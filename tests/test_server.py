@@ -13,7 +13,8 @@ from web.server import app
 def test_server_and_pass2_do_not_import_onnxruntime() -> None:
     code = (
         "import sys, web.server, core.pass2_render; "
-        "assert 'onnxruntime' not in sys.modules, 'onnxruntime must not be imported'"
+        "assert 'onnxruntime' not in sys.modules, 'onnxruntime must not be imported'; "
+        "assert 'openvino' not in sys.modules, 'openvino must not be imported'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr

@@ -7,7 +7,6 @@ from typing import Any
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
 import config
 from core.detectors.base import BaseDetector, Detection
@@ -135,11 +134,9 @@ class PlateDetector(BaseDetector):
         self.plate_conf = plate_conf
         self.plate_iou = plate_iou
 
-        self.plate_sess: ort.InferenceSession = create_session(plate_model)
+        self.plate_sess: Any = create_session(plate_model)
         self.plate_in = self.plate_sess.get_inputs()[0].name
-        self.vehicle_sess: ort.InferenceSession | None = (
-            create_session(vehicle_model) if high_precision else None
-        )
+        self.vehicle_sess: Any | None = create_session(vehicle_model) if high_precision else None
         self.vehicle_in = (
             self.vehicle_sess.get_inputs()[0].name if self.vehicle_sess is not None else ""
         )

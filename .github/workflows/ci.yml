@@ -107,4 +107,8 @@ jobs:
       - name: Verify available providers
         shell: bash
         run: |
-          uv run --no-sync python -c "import onnxruntime as o; p=o.get_available_providers(); print(p); assert '${{ matrix.expected_ep }}' in p"
+          if [ "${{ matrix.extra }}" = "openvino" ]; then
+            uv run --no-sync python -c "import openvino as ov; d=ov.Core().available_devices; print(d); assert 'CPU' in d"
+          else
+            uv run --no-sync python -c "import onnxruntime as o; p=o.get_available_providers(); print(p); assert '${{ matrix.expected_ep }}' in p"
+          fi

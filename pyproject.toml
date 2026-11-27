@@ -18,7 +18,7 @@ dependencies = [
 cpu = ["onnxruntime>=1.19.0"]
 dml = ["onnxruntime-directml>=1.19.0"]
 cuda = ["onnxruntime-gpu>=1.19.0"]
-openvino = ["onnxruntime-openvino>=1.19.0"]
+openvino = ["openvino>=2024.6.0"]
 
 [dependency-groups]
 dev = [
