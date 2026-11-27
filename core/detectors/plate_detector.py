@@ -1,0 +1,213 @@
+"""License plate detector with vehicle-crop zoom-in and optional horizontal-flip TTA."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+import config
+from core.detectors.base import BaseDetector, Detection
+from core.ep import create_session
+
+
+def letterbox(img: np.ndarray, new_shape: int) -> tuple[np.ndarray, float, tuple[float, float]]:
+    """Resize and pad image to square new_shape x new_shape."""
+    h, w = img.shape[:2]
+    scale = min(new_shape / h, new_shape / w)
+    new_unpad = (int(round(w * scale)), int(round(h * scale)))
+    dw = (new_shape - new_unpad[0]) / 2.0
+    dh = (new_shape - new_unpad[1]) / 2.0
+
+    if (w, h) != new_unpad:
+        img = cv2.resize(img, new_unpad, interpolation=cv2.INTER_LINEAR)
+
+    top = int(round(dh - 0.1))
+    bottom = int(round(dh + 0.1))
+    left = int(round(dw - 0.1))
+    right = int(round(dw + 0.1))
+    padded = cv2.copyMakeBorder(
+        img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+    )
+    return padded, scale, (dw, dh)
+
+
+def preprocess(img: np.ndarray, imgsz: int) -> tuple[np.ndarray, float, tuple[float, float]]:
+    """Convert BGR uint8 image to NCHW float32 [0, 1] tensor."""
+    padded, scale, pad = letterbox(img, imgsz)
+    rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+    chw = np.transpose(rgb, (2, 0, 1))
+    blob = np.ascontiguousarray(chw[None, ...], dtype=np.float32) / 255.0
+    return blob, scale, pad
+
+
+def nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thres: float) -> list[int]:
+    """Pure NumPy greedy NMS on xyxy boxes."""
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[order[1:]] - inter
+        iou = np.where(union > 0, inter / union, 0.0)
+        order = order[np.where(iou <= iou_thres)[0] + 1]
+    return keep
+
+
+def decode_yolo(
+    raw_output: np.ndarray,
+    orig_shape: tuple[int, int],
+    scale: float,
+    pad: tuple[float, float],
+    conf_thres: float,
+    iou_thres: float,
+    allowed_classes: frozenset[int] | None = None,
+) -> list[tuple[int, float, list[float]]]:
+    """Decode YOLO [1, 4+C, N] output into (cls_id, conf, [x1, y1, x2, y2])."""
+    preds = raw_output[0]
+    if preds.shape[0] < preds.shape[1]:
+        preds = preds.T  # [N, 4+C]
+
+    class_scores = preds[:, 4:]
+    cls_ids = np.argmax(class_scores, axis=1)
+    confs = class_scores[np.arange(len(preds)), cls_ids]
+
+    mask = confs >= conf_thres
+    if allowed_classes is not None:
+        mask &= np.isin(cls_ids, list(allowed_classes))
+    if not np.any(mask):
+        return []
+
+    boxes_xywh = preds[mask, :4]
+    confs = confs[mask]
+    cls_ids = cls_ids[mask]
+
+    cx, cy, w, h = boxes_xywh[:, 0], boxes_xywh[:, 1], boxes_xywh[:, 2], boxes_xywh[:, 3]
+    boxes_xyxy = np.stack([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0], axis=1)
+
+    max_wh = 7680.0
+    offsets = cls_ids.astype(np.float32)[:, None] * max_wh
+    keep = nms_boxes(boxes_xyxy + offsets, confs, iou_thres)
+
+    orig_h, orig_w = orig_shape
+    dw, dh = pad
+    out: list[tuple[int, float, list[float]]] = []
+    for idx in keep:
+        bx1 = float(np.clip((boxes_xyxy[idx, 0] - dw) / scale, 0.0, orig_w))
+        by1 = float(np.clip((boxes_xyxy[idx, 1] - dh) / scale, 0.0, orig_h))
+        bx2 = float(np.clip((boxes_xyxy[idx, 2] - dw) / scale, 0.0, orig_w))
+        by2 = float(np.clip((boxes_xyxy[idx, 3] - dh) / scale, 0.0, orig_h))
+        if bx2 > bx1 and by2 > by1:
+            out.append((int(cls_ids[idx]), float(confs[idx]), [bx1, by1, bx2, by2]))
+    return out
+
+
+class PlateDetector(BaseDetector):
+    """License plate detector combining full-frame, vehicle-crop zoom-in, and flip TTA."""
+
+    category = "plate"
+
+    def __init__(
+        self,
+        plate_model: Path = config.PLATE_MODEL,
+        vehicle_model: Path = config.YOLO_VEHICLE_MODEL,
+        high_precision: bool = config.HIGH_PRECISION_MODE,
+        flip_tta: bool = config.ENABLE_FLIP_TTA,
+        plate_conf: float = config.PLATE_CONF_THRES,
+        plate_iou: float = config.PLATE_IOU_THRES,
+    ) -> None:
+        self.high_precision = high_precision
+        self.flip_tta = flip_tta
+        self.plate_conf = plate_conf
+        self.plate_iou = plate_iou
+
+        self.plate_sess: ort.InferenceSession = create_session(plate_model)
+        self.plate_in = self.plate_sess.get_inputs()[0].name
+        self.vehicle_sess: ort.InferenceSession | None = (
+            create_session(vehicle_model) if high_precision else None
+        )
+        self.vehicle_in = (
+            self.vehicle_sess.get_inputs()[0].name if self.vehicle_sess is not None else ""
+        )
+
+    def _run_plate(self, img: np.ndarray) -> list[tuple[float, list[float]]]:
+        blob, scale, pad = preprocess(img, config.PLATE_IMGSZ)
+        raw = self.plate_sess.run(None, {self.plate_in: blob})[0]
+        decoded = decode_yolo(
+            raw, img.shape[:2], scale, pad, conf_thres=self.plate_conf, iou_thres=self.plate_iou
+        )
+        return [(conf, box) for _, conf, box in decoded]
+
+    def _detect_vehicles(self, frame: np.ndarray) -> list[list[float]]:
+        if self.vehicle_sess is None:
+            return []
+        blob, scale, pad = preprocess(frame, config.YOLO_VEHICLE_IMGSZ)
+        raw = self.vehicle_sess.run(None, {self.vehicle_in: blob})[0]
+        decoded = decode_yolo(
+            raw,
+            frame.shape[:2],
+            scale,
+            pad,
+            conf_thres=config.VEHICLE_CONF_THRES,
+            iou_thres=0.45,
+            allowed_classes=config.VEHICLE_CLASS_IDS,
+        )
+        return [box for _, _, box in decoded]
+
+    def detect(self, frame: np.ndarray, context: dict[str, Any]) -> list[Detection]:
+        h, w = frame.shape[:2]
+        candidates: list[tuple[float, list[float]]] = []
+
+        # 1. Vehicle detection + zoomed crop pass
+        if self.high_precision and self.vehicle_sess is not None:
+            vehicles = self._detect_vehicles(frame)
+            context["vehicles"] = vehicles
+            for vx1, vy1, vx2, vy2 in vehicles:
+                vw, vh = vx2 - vx1, vy2 - vy1
+                pad_x = vw * config.VEHICLE_CROP_PAD
+                pad_y = vh * config.VEHICLE_CROP_PAD
+                cx1 = max(0, int(np.floor(vx1 - pad_x)))
+                cy1 = max(0, int(np.floor(vy1 - pad_y)))
+                cx2 = min(w, int(np.ceil(vx2 + pad_x)))
+                cy2 = min(h, int(np.ceil(vy2 + pad_y)))
+                if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+                    continue
+                crop = frame[cy1:cy2, cx1:cx2]
+                for conf, box in self._run_plate(crop):
+                    candidates.append(
+                        (conf, [box[0] + cx1, box[1] + cy1, box[2] + cx1, box[3] + cy1])
+                    )
+
+        # 2. Full-frame pass
+        candidates.extend(self._run_plate(frame))
+
+        # 3. Optional horizontal flip TTA on full frame
+        if self.flip_tta:
+            flipped = cv2.flip(frame, 1)
+            for conf, box in self._run_plate(flipped):
+                candidates.append((conf, [w - box[2], box[1], w - box[0], box[3]]))
+
+        if not candidates:
+            return []
+
+        boxes_arr = np.array([b for _, b in candidates], dtype=np.float32)
+        scores_arr = np.array([c for c, _ in candidates], dtype=np.float32)
+        keep = nms_boxes(boxes_arr, scores_arr, self.plate_iou)
+        return [
+            Detection(category=self.category, box=boxes_arr[i].tolist(), conf=float(scores_arr[i]))
+            for i in keep
+        ]

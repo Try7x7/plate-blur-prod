@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VideoBlur Keyframe Editor</title>
+  <style>
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0f172a; color:#f8fafc; display:flex; flex-direction:column; height:100vh; }
+    header { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; background:#0b1120; border-bottom:1px solid #334155; }
+    .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    button, a.btn { background:#334155; color:#f8fafc; border:1px solid #475569; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:13px; text-decoration:none; }
+    button.primary { background:#0284c7; border-color:#0ea5e9; }
+    button.danger { background:#991b1b; border-color:#dc2626; }
+    .stage { position:relative; flex:1; display:flex; align-items:center; justify-content:center; overflow:hidden; background:#020617; }
+    video, canvas { position:absolute; max-width:100%; max-height:100%; }
+    canvas { cursor:crosshair; }
+    footer { padding:8px 16px; background:#0b1120; border-top:1px solid #334155; font-size:12px; color:#94a3b8; display:flex; justify-content:space-between; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="controls">
+      <a class="btn" href="/">← 返回列表</a>
+      <strong id="titleLabel">加载中...</strong>
+      <span id="frameLabel" style="font-family:monospace; color:#38bdf8;">Frame 0</span>
+    </div>
+    <div class="controls">
+      <button onclick="stepFrame(-1)">← 上一帧</button>
+      <button onclick="togglePlay()">播放 / 暂停</button>
+      <button onclick="stepFrame(1)">下一帧 →</button>
+      <button class="danger" onclick="toggleSelectedEnabled()">禁用/启用选中框 (Del)</button>
+      <button class="primary" onclick="saveAndRender()">保存并重新渲染</button>
+    </div>
+  </header>
+
+  <div class="stage" id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <footer>
+    <span>操作提示：←/→ 0误差逐帧微调 · 拖四角修改关键帧 · 空白处拉框新建手动轨迹 · Delete 禁用/启用轨迹</span>
+    <span id="statusMsg">就绪</span>
+  </footer>
+
+  <script>
+    const COLORS = { plate: '#22c55e', face: '#3b82f6', sign: '#eab308' };
+    const params = new URLSearchParams(location.search);
+    const videoId = params.get('id') || '';
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const frameLabel = document.getElementById('frameLabel');
+    const statusMsg = document.getElementById('statusMsg');
+
+    let tracksData = null;
+    let currentFrame = 0;
+    let exactMode = false;
+    let exactImg = null;
+    let selectedTrackId = null;
+    let dragState = null;
+
+    async function init() {
+      if (!videoId) { statusMsg.textContent = '缺少视频 ID'; return; }
+      document.getElementById('titleLabel').textContent = videoId;
+      tracksData = await (await fetch(`/api/videos/${encodeURIComponent(videoId)}/tracks`)).json();
+      video.src = `/api/videos/${encodeURIComponent(videoId)}/stream`;
+      await new Promise(res => video.addEventListener('loadedmetadata', res, { once: true }));
+      resizeCanvas();
+      stepFrame(0, true);
+      if ('requestVideoFrameCallback' in video) {
+        const onVfc = (_now, meta) => {
+          if (!exactMode && !video.paused) {
+            currentFrame = Math.round(meta.mediaTime * (tracksData.fps || 30));
+            drawOverlay();
+          }
+          video.requestVideoFrameCallback(onVfc);
+        };
+        video.requestVideoFrameCallback(onVfc);
+      }
+    }
+
+    function resizeCanvas() {
+      const w = tracksData?.width || video.videoWidth || 640;
+      const h = tracksData?.height || video.videoHeight || 480;
+      canvas.width = w;
+      canvas.height = h;
+      const stage = document.getElementById('stage').getBoundingClientRect();
+      const scale = Math.min(stage.width / w, stage.height / h);
+      const dw = Math.floor(w * scale);
+      const dh = Math.floor(h * scale);
+      canvas.style.width = dw + 'px';
+      canvas.style.height = dh + 'px';
+      video.style.width = dw + 'px';
+      video.style.height = dh + 'px';
+    }
+    window.addEventListener('resize', resizeCanvas);
+
+    function interpolateBox(kfs, f) {
+      if (!kfs || !kfs.length) return null;
+      if (f < kfs[0].frame || f > kfs[kfs.length - 1].frame) return null;
+      for (let i = 0; i < kfs.length; i++) {
+        if (kfs[i].frame === f) return [...kfs[i].box];
+        if (kfs[i].frame > f) {
+          const p = kfs[i - 1], n = kfs[i];
+          if (n.frame - p.frame > 16) return null;
+          const a = (f - p.frame) / (n.frame - p.frame);
+          return [0,1,2,3].map(j => (1 - a) * p.box[j] + a * n.box[j]);
+        }
+      }
+      return null;
+    }
+
+    function drawOverlay() {
+      frameLabel.textContent = `Frame ${currentFrame} / ${tracksData.total_frames || '?'}`;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (exactMode && exactImg) {
+        ctx.drawImage(exactImg, 0, 0, canvas.width, canvas.height);
+      }
+      for (const tr of (tracksData?.tracks || [])) {
+        const box = interpolateBox(tr.keyframes, currentFrame);
+        if (!box) continue;
+        const [x1, y1, x2, y2] = [box[0]*canvas.width, box[1]*canvas.height, box[2]*canvas.width, box[3]*canvas.height];
+        const color = tr.enabled ? (COLORS[tr.category] || '#22c55e') : '#64748b';
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = (tr.id === selectedTrackId) ? 4 : 2;
+        if (tr.source !== 'auto') ctx.setLineDash([6, 4]);
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.fillStyle = color;
+        ctx.font = '14px sans-serif';
+        ctx.fillText(`#${tr.id} ${tr.category}${tr.enabled ? '' : ' [禁用]'}`, x1 + 2, Math.max(14, y1 - 4));
+        if (tr.id === selectedTrackId) {
+          for (const [cx, cy] of [[x1,y1],[x2,y1],[x2,y2],[x1,y2]]) {
+            ctx.fillRect(cx - 5, cy - 5, 10, 10);
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    async function stepFrame(delta, absolute = false) {
+      video.pause();
+      exactMode = true;
+      video.style.visibility = 'hidden';
+      const maxF = Math.max(0, (tracksData?.total_frames || 1) - 1);
+      currentFrame = Math.max(0, Math.min(maxF, absolute ? delta : currentFrame + delta));
+      statusMsg.textContent = `加载精确帧 #${currentFrame}...`;
+      const img = new Image();
+      img.onload = () => { exactImg = img; drawOverlay(); statusMsg.textContent = `精确帧 #${currentFrame}`; };
+      img.src = `/api/videos/${encodeURIComponent(videoId)}/frame?idx=${currentFrame}&t=${Date.now()}`;
+    }
+
+    function togglePlay() {
+      if (video.paused) {
+        exactMode = false;
+        video.style.visibility = 'visible';
+        video.currentTime = currentFrame / (tracksData?.fps || 30);
+        video.play();
+      } else {
+        stepFrame(Math.round(video.currentTime * (tracksData?.fps || 30)), true);
+      }
+    }
+
+    function upsertKeyframe(tr, frame, box) {
+      const idx = tr.keyframes.findIndex(k => k.frame === frame);
+      if (idx >= 0) tr.keyframes[idx].box = box;
+      else { tr.keyframes.push({ frame, box }); tr.keyframes.sort((a,b) => a.frame - b.frame); }
+    }
+
+    function canvasCoords(e) {
+      const r = canvas.getBoundingClientRect();
+      return [(e.clientX - r.left) * (canvas.width / r.width), (e.clientY - r.top) * (canvas.height / r.height)];
+    }
+
+    canvas.addEventListener('mousedown', (e) => {
+      const [mx, my] = canvasCoords(e);
+      // Check corner handles of selected track
+      const sel = tracksData.tracks.find(t => t.id === selectedTrackId);
+      if (sel) {
+        const b = interpolateBox(sel.keyframes, currentFrame);
+        if (b) {
+          const px = [b[0]*canvas.width, b[1]*canvas.height, b[2]*canvas.width, b[3]*canvas.height];
+          const corners = [[px[0],px[1],0],[px[2],px[1],1],[px[2],px[3],2],[px[0],px[3],3]];
+          for (const [cx, cy, ci] of corners) {
+            if (Math.hypot(mx - cx, my - cy) <= 14) {
+              dragState = { mode: 'corner', track: sel, corner: ci, box: px };
+              return;
+            }
+          }
+        }
+      }
+      // Check hit on any track
+      for (const tr of [...tracksData.tracks].reverse()) {
+        const b = interpolateBox(tr.keyframes, currentFrame);
+        if (!b) continue;
+        const [x1,y1,x2,y2] = [b[0]*canvas.width, b[1]*canvas.height, b[2]*canvas.width, b[3]*canvas.height];
+        if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) {
+          selectedTrackId = tr.id;
+          drawOverlay();
+          return;
+        }
+      }
+      // Start drawing new manual track
+      dragState = { mode: 'new', sx: mx, sy: my, ex: mx, ey: my };
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      if (!dragState) return;
+      const [mx, my] = canvasCoords(e);
+      if (dragState.mode === 'corner') {
+        const b = dragState.box;
+        if (dragState.corner === 0) { b[0] = mx; b[1] = my; }
+        if (dragState.corner === 1) { b[2] = mx; b[1] = my; }
+        if (dragState.corner === 2) { b[2] = mx; b[3] = my; }
+        if (dragState.corner === 3) { b[0] = mx; b[3] = my; }
+        const norm = [
+          Math.min(b[0], b[2]) / canvas.width, Math.min(b[1], b[3]) / canvas.height,
+          Math.max(b[0], b[2]) / canvas.width, Math.max(b[1], b[3]) / canvas.height,
+        ];
+        upsertKeyframe(dragState.track, currentFrame, norm);
+        drawOverlay();
+      } else if (dragState.mode === 'new') {
+        dragState.ex = mx; dragState.ey = my;
+        drawOverlay();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(dragState.sx, dragState.sy, mx - dragState.sx, my - dragState.sy);
+      }
+    });
+
+    canvas.addEventListener('mouseup', () => {
+      if (!dragState) return;
+      if (dragState.mode === 'new') {
+        const w = Math.abs(dragState.ex - dragState.sx);
+        const h = Math.abs(dragState.ey - dragState.sy);
+        if (w > 10 && h > 10) {
+          const norm = [
+            Math.min(dragState.sx, dragState.ex) / canvas.width,
+            Math.min(dragState.sy, dragState.ey) / canvas.height,
+            Math.max(dragState.sx, dragState.ex) / canvas.width,
+            Math.max(dragState.sy, dragState.ey) / canvas.height,
+          ];
+          const maxId = tracksData.tracks.reduce((m, t) => Math.max(m, t.id), 0);
+          const newTr = {
+            id: maxId + 1, category: 'plate', source: 'manual',
+            enabled: true, blur_style: 'gaussian', pad_x: 0.20, pad_y: 0.28,
+            keyframes: [{ frame: currentFrame, box: norm }],
+          };
+          tracksData.tracks.push(newTr);
+          selectedTrackId = newTr.id;
+        }
+        drawOverlay();
+      }
+      dragState = null;
+    });
+
+    function toggleSelectedEnabled() {
+      const tr = tracksData?.tracks?.find(t => t.id === selectedTrackId);
+      if (!tr) return;
+      tr.enabled = !tr.enabled;
+      drawOverlay();
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepFrame(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); stepFrame(1); }
+      else if (e.key === 'Delete') { e.preventDefault(); toggleSelectedEnabled(); }
+      else if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+    });
+
+    async function saveAndRender() {
+      statusMsg.textContent = '保存 tracks.json...';
+      await fetch(`/api/videos/${encodeURIComponent(videoId)}/tracks`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(tracksData),
+      });
+      await fetch(`/api/videos/${encodeURIComponent(videoId)}/render`, { method: 'POST' });
+      statusMsg.textContent = '已保存并加入渲染队列！';
+    }
+
+    init();
+  </script>
+</body>
+</html>

@@ -1,0 +1,65 @@
+"""Global configuration for plate-blur-prod."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent
+MODELS_DIR = Path(os.environ.get("PLATE_MODELS_DIR", str(ROOT_DIR / "models")))
+BIN_DIR = Path(os.environ.get("PLATE_BIN_DIR", str(ROOT_DIR / "bin")))
+WORKSPACE_DIR = Path(os.environ.get("PLATE_WORKSPACE_DIR", str(ROOT_DIR / "workspace")))
+
+# Model paths & fixed input sizes
+YOLO_VEHICLE_MODEL = MODELS_DIR / "yolo11s.onnx"
+YOLO_VEHICLE_IMGSZ = 640
+VEHICLE_CLASS_IDS = frozenset({2, 3, 5, 7})  # COCO: car, motorcycle, bus, truck
+VEHICLE_CONF_THRES = 0.35
+
+PLATE_MODEL = MODELS_DIR / "plate_v1m.onnx"
+PLATE_IMGSZ = 960
+PLATE_CONF_THRES = 0.15  # Low entry threshold for ByteTrack
+PLATE_IOU_THRES = 0.45
+
+# High-precision detection pipeline
+HIGH_PRECISION_MODE = True
+ENABLE_FLIP_TTA = True
+VEHICLE_CROP_PAD = 0.08
+
+# Quality filter (evaluated on raw unpadded box)
+MIN_PLATE_WIDTH = 35
+MIN_PLATE_HEIGHT = 14
+MIN_LAPLACIAN_VAR = 60.0
+
+# Default blur padding ratios (relative to box width/height)
+DEFAULT_PAD_X = 0.20
+DEFAULT_PAD_Y = 0.28
+
+# Tracker & keyframe simplification
+TRACK_HIGH_CONF = 0.25
+TRACK_LOW_CONF = 0.15
+TRACK_MIN_HITS_IF_LOW_CONF = 2
+TRACK_MAX_GAP = 15
+TRACK_EXTRAPOLATE_FRAMES = 4
+KEYFRAME_STRIDE = 5
+
+# Quality review heuristics
+REVIEW_MIN_VEHICLE_FRAMES = 15
+REVIEW_MIN_VEHICLE_AREA_RATIO = 0.02
+
+# Video encoding settings
+VIDEO_CODEC = os.environ.get("PLATE_VIDEO_CODEC", "libx264")
+VIDEO_PRESET = os.environ.get("PLATE_VIDEO_PRESET", "medium")
+VIDEO_CRF = int(os.environ.get("PLATE_VIDEO_CRF", "20"))
+AUDIO_CODEC = "aac"
+AUDIO_BITRATE = "128k"
+
+
+def resolve_binary(name: str) -> str:
+    """Resolve an external binary (ffmpeg/ffprobe) from bin/ first, then PATH."""
+    exe = f"{name}.exe" if sys.platform == "win32" else name
+    candidate = BIN_DIR / exe
+    if candidate.is_file():
+        return str(candidate)
+    return name

@@ -1,0 +1,4 @@
+# Require maintainer review for CI/CD, security workflows, and dependency locks
+/.github/ @Try7x7
+/pyproject.toml @Try7x7
+/uv.lock @Try7x7

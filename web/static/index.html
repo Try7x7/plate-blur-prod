@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VideoBlur Studio — 素材管理</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --warn:#f59e0b; --ok:#22c55e; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; align-items:center; justify-content:space-between; padding:16px 24px; border-bottom:1px solid var(--border); background:#0b1120; }
+    h1 { margin:0; font-size:18px; font-weight:600; }
+    main { max-width:1100px; margin:24px auto; padding:0 16px; }
+    .toolbar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+    button, .btn { background:#334155; color:var(--text); border:1px solid #475569; padding:7px 14px; border-radius:6px; cursor:pointer; font-size:13px; text-decoration:none; display:inline-block; }
+    button:hover, .btn:hover { background:#475569; }
+    button.primary { background:#0284c7; border-color:#0ea5e9; }
+    button.active { background:var(--accent); color:#0f172a; font-weight:600; border-color:var(--accent); }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; gap:16px; }
+    .card.review { border-left:4px solid var(--warn); }
+    .card.blurred { border-left:4px solid var(--ok); }
+    .meta { font-size:12px; color:var(--muted); margin-top:4px; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; margin-left:8px; }
+    .badge.warn { background:rgba(245,158,11,.2); color:#fbbf24; }
+    .badge.ok { background:rgba(34,197,94,.2); color:#4ade80; }
+    .actions { display:flex; gap:8px; flex-wrap:wrap; }
+    #jobsBox { margin-bottom:16px; font-size:13px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>VideoBlur Studio</h1>
+    <div>
+      <input type="file" id="fileInput" accept="video/*" style="display:none" />
+      <button class="primary" onclick="document.getElementById('fileInput').click()">上传视频</button>
+    </div>
+  </header>
+  <main>
+    <div class="toolbar">
+      <button class="active" data-filter="all" onclick="setFilter('all', this)">全部</button>
+      <button data-filter="review" onclick="setFilter('review', this)">待复核 (标黄)</button>
+      <button data-filter="blurred" onclick="setFilter('blurred', this)">已打码</button>
+      <button onclick="loadVideos()">刷新</button>
+    </div>
+    <div id="jobsBox"></div>
+    <div id="videoList">加载中...</div>
+  </main>
+
+  <script>
+    let currentFilter = 'all';
+    let videos = [];
+
+    function setFilter(f, btn) {
+      currentFilter = f;
+      document.querySelectorAll('.toolbar button[data-filter]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderList();
+    }
+
+    async function api(url, opts) {
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+
+    async function loadVideos() {
+      videos = await api('/api/videos');
+      renderList();
+      const jobs = await api('/api/jobs');
+      const active = jobs.filter(j => j.status === 'running' || j.status === 'pending');
+      document.getElementById('jobsBox').innerHTML = active.length
+        ? active.map(j => `队列任务 [${j.kind}] ${j.video_id}: ${j.status} (${j.progress}/${j.total})`).join('<br>')
+        : '当前无运行中任务';
+    }
+
+    function renderList() {
+      const box = document.getElementById('videoList');
+      const filtered = videos.filter(v => {
+        if (currentFilter === 'review') return v.needs_review;
+        if (currentFilter === 'blurred') return v.blurred;
+        return true;
+      });
+      if (!filtered.length) {
+        box.innerHTML = '<div class="card">暂无匹配视频（可将视频放入 workspace/inputs/ 或点击右上角上传）</div>';
+        return;
+      }
+      box.innerHTML = filtered.map(v => {
+        const cls = v.needs_review ? 'review' : (v.blurred ? 'blurred' : '');
+        const badges = [
+          v.needs_review ? '<span class="badge warn">待复核</span>' : '',
+          v.blurred ? '<span class="badge ok">已打码</span>' : '',
+        ].join('');
+        return `
+          <div class="card ${cls}">
+            <div>
+              <strong>${v.filename}</strong>${badges}
+              <div class="meta">${v.width || '?'}x${v.height || '?'} @ ${(v.fps || 0).toFixed(2)}fps · 帧数: ${v.total_frames || '?'} · 轨迹: ${v.track_count}</div>
+            </div>
+            <div class="actions">
+              <button onclick="triggerDetect('${v.id}')">1. 检测</button>
+              <a class="btn" href="/editor?id=${encodeURIComponent(v.id)}">2. 关键帧微调</a>
+              <button class="primary" onclick="triggerRender('${v.id}')">3. 渲染成片</button>
+              ${v.has_output ? `<a class="btn" href="/api/videos/${encodeURIComponent(v.id)}/output" target="_blank">下载成片</a>` : ''}
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    async function triggerDetect(id) {
+      await api(`/api/videos/${encodeURIComponent(id)}/detect`, { method: 'POST' });
+      loadVideos();
+    }
+
+    async function triggerRender(id) {
+      await api(`/api/videos/${encodeURIComponent(id)}/render`, { method: 'POST' });
+      loadVideos();
+    }
+
+    document.getElementById('fileInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('file', file);
+      await api('/api/videos/upload', { method: 'POST', body: fd });
+      e.target.value = '';
+      loadVideos();
+    });
+
+    loadVideos();
+    setInterval(loadVideos, 3000);
+  </script>
+</body>
+</html>

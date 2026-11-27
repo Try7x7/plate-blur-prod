@@ -1,0 +1,47 @@
+[project]
+name = "plate-blur-prod"
+version = "0.1.0"
+description = "Lightweight multi-target video blurring pipeline powered by ONNX Runtime"
+readme = "README.md"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "fastapi>=0.115.0",
+  "numpy>=2.0.0",
+  "opencv-python-headless>=4.10.0",
+  "python-multipart>=0.0.12",
+  "scipy>=1.14.0",
+  "uvicorn>=0.32.0",
+]
+
+[project.optional-dependencies]
+cpu = ["onnxruntime>=1.19.0"]
+dml = ["onnxruntime-directml>=1.19.0"]
+cuda = ["onnxruntime-gpu>=1.19.0"]
+openvino = ["onnxruntime-openvino>=1.19.0"]
+
+[dependency-groups]
+dev = [
+  "httpx2[dml]>=2.16.2",
+  "pytest>=8.3.0",
+  "ruff>=0.8.0",
+]
+
+[tool.uv]
+conflicts = [[
+  { extra = "cpu" },
+  { extra = "cuda" },
+  { extra = "openvino" },
+  { extra = "dml" },
+]]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

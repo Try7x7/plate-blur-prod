@@ -1,0 +1,60 @@
+[
+  {
+    "model": "yolo11s.onnx",
+    "inputs": [
+      [
+        "images",
+        [
+          1,
+          3,
+          640,
+          640
+        ],
+        "tensor(float)"
+      ]
+    ],
+    "outputs": [
+      [
+        "output0",
+        [
+          1,
+          84,
+          8400
+        ],
+        "tensor(float)"
+      ]
+    ],
+    "matched_boxes": 0,
+    "min_iou": null,
+    "max_conf_diff": null
+  },
+  {
+    "model": "plate_v1m.onnx",
+    "inputs": [
+      [
+        "images",
+        [
+          1,
+          3,
+          960,
+          960
+        ],
+        "tensor(float)"
+      ]
+    ],
+    "outputs": [
+      [
+        "output0",
+        [
+          1,
+          5,
+          18900
+        ],
+        "tensor(float)"
+      ]
+    ],
+    "matched_boxes": 0,
+    "min_iou": null,
+    "max_conf_diff": null
+  }
+]

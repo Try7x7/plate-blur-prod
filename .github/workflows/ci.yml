@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-cpu:
+    name: Test (${{ matrix.os }} / cpu)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Check uv.lock consistency
+        run: uv lock --check
+
+      - name: Verify mutually exclusive extras are rejected
+        shell: bash
+        run: |
+          if uv sync --extra cpu --extra dml; then
+            echo "ERROR: conflicting extras should be rejected"
+            exit 1
+          fi
+
+      - name: Install dependencies (cpu)
+        run: uv sync --locked --extra cpu
+
+      - name: Lint and format check
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+
+      - name: Run unit tests
+        run: uv run --no-sync pytest -v
+
+      - name: Download ONNX models from plate-blur-builder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo Try7x7/plate-blur-builder --pattern "*" --dir models --clobber
+
+      - name: Run Pass 1 -> Pass 2 on synthetic rotated sample (PLATE_EP=cpu)
+        shell: bash
+        env:
+          PLATE_EP: cpu
+        run: |
+          mkdir -p workspace
+          ffmpeg -y -loglevel error -f lavfi -i testsrc=duration=0.4:size=320x240:rate=10 -c:v libx264 -pix_fmt yuv420p workspace/raw.mp4
+          ffmpeg -y -loglevel error -display_rotation:v:0 90 -i workspace/raw.mp4 -c copy workspace/sample.mp4
+          uv run --no-sync python -m core.pass1_detect --input workspace/sample.mp4 --tracks workspace/tracks.json
+          uv run --no-sync python -m core.pass2_render --input workspace/sample.mp4 --tracks workspace/tracks.json --output workspace/out.mp4
+          COMMENT=$(ffprobe -v error -show_entries format_tags=comment -of default=nw=1:nk=1 workspace/out.mp4)
+          echo "Output comment: $COMMENT"
+          echo "$COMMENT" | grep -q "plate_blurred=1"
+
+  smoke-extras:
+    name: Smoke Install (${{ matrix.os }} / ${{ matrix.extra }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            extra: dml
+            expected_ep: DmlExecutionProvider
+          - os: windows-latest
+            extra: openvino
+            expected_ep: OpenVINOExecutionProvider
+          - os: windows-latest
+            extra: cuda
+            expected_ep: CUDAExecutionProvider
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Sync extra ${{ matrix.extra }}
+        run: uv sync --locked --extra ${{ matrix.extra }} --no-dev
+
+      - name: Verify available providers
+        shell: bash
+        run: |
+          uv run --no-sync python -c "import onnxruntime as o; p=o.get_available_providers(); print(p); assert '${{ matrix.expected_ep }}' in p"
