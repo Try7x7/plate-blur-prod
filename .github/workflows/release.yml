@@ -16,9 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - artifact: app-win-dml
+          - artifact: app-win-cpu
             os: windows-latest
-            extra: dml
+            extra: cpu
             platform: win
             split_7z: false
           - artifact: app-win-cuda

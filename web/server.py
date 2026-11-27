@@ -197,6 +197,19 @@ class JobManager:
                 self._save_state()
             return dict(job)
 
+    def cancel_all(self) -> int:
+        cancelled = 0
+        with self._lock:
+            for job in self._jobs.values():
+                if job["status"] in ("pending", "running"):
+                    job["status"] = "cancelled"
+                    job["message"] = "Stopped by user (Stop All)"
+                    cancelled += 1
+            if self._active_proc and self._active_proc.poll() is None:
+                self._active_proc.terminate()
+            self._save_state()
+        return cancelled
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -487,3 +500,8 @@ def list_all_jobs() -> list[dict[str, Any]]:
 @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(_require_auth)])
 def cancel_job(job_id: str) -> dict[str, Any]:
     return jobs.cancel(job_id)
+
+
+@app.post("/api/jobs/cancel-all", dependencies=[Depends(_require_auth)])
+def cancel_all_jobs() -> dict[str, int]:
+    return {"cancelled": jobs.cancel_all()}

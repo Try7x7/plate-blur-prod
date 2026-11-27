@@ -40,6 +40,7 @@
       <button data-filter="review" onclick="setFilter('review', this)">待复核 (标黄)</button>
       <button data-filter="blurred" onclick="setFilter('blurred', this)">已打码</button>
       <button onclick="loadVideos()">刷新</button>
+      <button onclick="stopAllJobs()" style="background:#991b1b;border-color:#dc2626;">全部停止</button>
     </div>
     <div id="jobsBox"></div>
     <div id="videoList">加载中...</div>
@@ -112,6 +113,11 @@
 
     async function triggerRender(id) {
       await api(`/api/videos/${encodeURIComponent(id)}/render`, { method: 'POST' });
+      loadVideos();
+    }
+
+    async function stopAllJobs() {
+      await api('/api/jobs/cancel-all', { method: 'POST' });
       loadVideos();
     }
 

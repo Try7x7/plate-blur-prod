@@ -8,17 +8,17 @@ from pathlib import Path
 
 import onnxruntime as ort
 
+import config
+
 PRIORITY = [
     "CUDAExecutionProvider",
     "OpenVINOExecutionProvider",
-    "DmlExecutionProvider",
     "CPUExecutionProvider",
 ]
 
 _EP_MAP = {
     "cpu": "CPUExecutionProvider",
     "cuda": "CUDAExecutionProvider",
-    "dml": "DmlExecutionProvider",
     "openvino": "OpenVINOExecutionProvider",
 }
 
@@ -39,8 +39,11 @@ def create_session(model_path: str | Path) -> ort.InferenceSession:
         providers = [p for p in PRIORITY if p in avail] or ["CPUExecutionProvider"]
 
     so = ort.SessionOptions()
-    so.enable_mem_pattern = False  # Required for DirectML
+    so.enable_mem_pattern = False
     so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if config.CPU_THREADS > 0:
+        so.intra_op_num_threads = config.CPU_THREADS
+        so.inter_op_num_threads = 1
 
     try:
         sess = ort.InferenceSession(model_str, so, providers=providers)

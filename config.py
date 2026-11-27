@@ -55,6 +55,9 @@ VIDEO_CRF = int(os.environ.get("PLATE_VIDEO_CRF", "20"))
 AUDIO_CODEC = "aac"
 AUDIO_BITRATE = "128k"
 
+# CPU execution threads (defaults to 8 P-cores to avoid hybrid-core contention)
+CPU_THREADS = int(os.environ.get("PLATE_THREADS", "8"))
+
 
 def resolve_binary(name: str) -> str:
     """Resolve an external binary (ffmpeg/ffprobe) from bin/ first, then PATH."""
