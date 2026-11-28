@@ -105,7 +105,17 @@ def fuse_or_nms_boxes(
 
             if iou >= iou_thres or containment >= containment_thres:
                 used[j] = True
-                if containment >= containment_thres:
+                # Only expand cur into union when B is a valid larger box containing cur
+                # (prevents tiny noisy slivers from inflating/jittering a full-plate box)
+                bw_b = b[2] - b[0]
+                bh_b = b[3] - b[1]
+                cur_in_b = inter / area_cur
+                if (
+                    cur_in_b >= containment_thres
+                    and area_b > area_cur * 1.15
+                    and bw_b >= config.MIN_PLATE_WIDTH
+                    and bh_b >= config.MIN_PLATE_HEIGHT
+                ):
                     union = np.array(
                         [min(cur[0], b[0]), min(cur[1], b[1]), max(cur[2], b[2]), max(cur[3], b[3])]
                     )

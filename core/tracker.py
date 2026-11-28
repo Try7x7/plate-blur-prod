@@ -169,6 +169,54 @@ def fill_and_extrapolate(
     return dense
 
 
+def smooth_dense_track(
+    dense: dict[int, list[float]],
+    width: int,
+    height: int,
+) -> dict[int, list[float]]:
+    """Apply zero-phase centered triangular smoothing to reduce frame-to-frame box jitter."""
+    frames = sorted(dense)
+    if len(frames) < 3:
+        return dense
+
+    # Split into contiguous frame segments so smoothing never bleeds across gaps
+    segments: list[list[int]] = [[frames[0]]]
+    for f in frames[1:]:
+        if f == segments[-1][-1] + 1:
+            segments[-1].append(f)
+        else:
+            segments.append([f])
+
+    weights = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float32)
+    smoothed: dict[int, list[float]] = {}
+    for seg in segments:
+        if len(seg) < 3:
+            for f in seg:
+                smoothed[f] = list(dense[f])
+            continue
+        arr = np.array([dense[f] for f in seg], dtype=np.float32)
+        cx = (arr[:, 0] + arr[:, 2]) * 0.5
+        cy = (arr[:, 1] + arr[:, 3]) * 0.5
+        bw = arr[:, 2] - arr[:, 0]
+        bh = arr[:, 3] - arr[:, 1]
+        n = len(seg)
+        for i, f in enumerate(seg):
+            lo = max(0, i - 2)
+            hi = min(n, i + 3)
+            w_slice = weights[2 - (i - lo) : 2 + (hi - i)]
+            w_norm = w_slice / np.sum(w_slice)
+            scx = float(np.dot(cx[lo:hi], w_norm))
+            scy = float(np.dot(cy[lo:hi], w_norm))
+            sbw = float(np.dot(bw[lo:hi], w_norm))
+            sbh = float(np.dot(bh[lo:hi], w_norm))
+            smoothed[f] = _clamp_pixel_box(
+                [scx - sbw * 0.5, scy - sbh * 0.5, scx + sbw * 0.5, scy + sbh * 0.5],
+                width,
+                height,
+            )
+    return smoothed
+
+
 def simplify_to_keyframes(
     dense: dict[int, list[float]],
     width: int,
@@ -481,7 +529,42 @@ class MultiTargetTracker:
                 return None
             return clamped
 
-        dense: dict[int, list[float]] = {f: list(observations[f]) for f in frames}
+        # Canonical relative size protection (Item 3): prevent half-plate detections from shrinking
+        if len(rel_obs) >= 3:
+            rws = [r[2] - r[0] for r in rel_obs.values()]
+            rhs = [r[3] - r[1] for r in rel_obs.values()]
+            canon_rw = float(np.percentile(rws, 75))
+            canon_rh = float(np.percentile(rhs, 75))
+            # Reference center from frames that are close to canonical full-plate width
+            full_rels = [r for r in rel_obs.values() if (r[2] - r[0]) >= 0.75 * canon_rw]
+            ref_rcx = float(np.median([(r[0] + r[2]) * 0.5 for r in full_rels]))
+            ref_rcy = float(np.median([(r[1] + r[3]) * 0.5 for r in full_rels]))
+
+            for f, r in list(rel_obs.items()):
+                rw = r[2] - r[0]
+                rh = r[3] - r[1]
+                if rw < 0.70 * canon_rw or rh < 0.70 * canon_rh:
+                    rcx = (r[0] + r[2]) * 0.5
+                    rcy = (r[1] + r[3]) * 0.5
+                    # Pull shrunk half-plate center toward canonical full-plate center
+                    new_rcx = 0.35 * rcx + 0.65 * ref_rcx if rw < 0.70 * canon_rw else rcx
+                    new_rcy = 0.50 * rcy + 0.50 * ref_rcy if rh < 0.70 * canon_rh else rcy
+                    new_rw = max(rw, 0.90 * canon_rw)
+                    new_rh = max(rh, 0.90 * canon_rh)
+                    rel_obs[f] = [
+                        new_rcx - new_rw * 0.5,
+                        new_rcy - new_rh * 0.5,
+                        new_rcx + new_rw * 0.5,
+                        new_rcy + new_rh * 0.5,
+                    ]
+
+        dense: dict[int, list[float]] = {}
+        for f in frames:
+            if f in rel_obs and f in vframes:
+                proj = _project(rel_obs[f], vframes[f])
+                dense[f] = proj if proj is not None else list(observations[f])
+            else:
+                dense[f] = list(observations[f])
 
         for f0, f1 in zip(frames, frames[1:], strict=False):
             gap = f1 - f0
@@ -602,6 +685,7 @@ class MultiTargetTracker:
                     dense = fill_and_extrapolate(
                         tr.observations, self.width, self.height, total_frames
                     )
+                dense = smooth_dense_track(dense, self.width, self.height)
                 keyframes = simplify_to_keyframes(dense, self.width, self.height)
                 if not keyframes:
                     continue

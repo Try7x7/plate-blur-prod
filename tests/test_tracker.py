@@ -118,15 +118,35 @@ def test_fuse_or_nms_merges_contained_half_plate_into_full_plate() -> None:
         [
             [100.0, 200.0, 125.0, 218.0],  # half plate
             [100.0, 200.0, 155.0, 218.0],  # full plate
+            [110.0, 198.0, 118.0, 210.0],  # tiny noisy sliver should NOT inflate full plate
         ],
         dtype=np.float32,
     )
-    scores = np.array([0.75, 0.60], dtype=np.float32)
+    scores = np.array([0.75, 0.60, 0.50], dtype=np.float32)
     fused = fuse_or_nms_boxes(boxes, scores, iou_thres=0.45, containment_thres=0.70)
     assert len(fused) == 1
     box, score, _ = fused[0]
     assert score == 0.75
     assert box == [100.0, 200.0, 155.0, 218.0]
+
+
+def test_canonical_relative_size_prevents_half_plate_collapse() -> None:
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    for f in range(20):
+        vbox = [200.0, 300.0, 400.0, 500.0]
+        # First 10 frames: full plate (width 60px); last 10 frames: half-plate collapse (width 22px)
+        if f < 10:
+            pbox = [270.0, 420.0, 330.0, 440.0]
+        else:
+            pbox = [270.0, 420.0, 292.0, 438.0]
+        tracker.update(f, [Detection("plate", pbox, 0.8)], vehicles=[vbox])
+
+    tracks, _, _ = tracker.finalize(total_frames=20)
+    assert len(tracks) == 1
+    box15 = interpolate_box_at_frame(tracks[0]["keyframes"], 15)
+    assert box15 is not None
+    # Restored width should stay close to canonical 60px (>= 50px), not collapse to 22px
+    assert (box15[2] - box15[0]) * 1000.0 >= 50.0
 
 
 def test_vehicle_tracks_deduplicated_for_overlapping_car_and_truck() -> None:
