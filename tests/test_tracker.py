@@ -108,3 +108,35 @@ def test_dedupe_overlapping_duplicate_track() -> None:
     assert len(tracks) == 1
     assert tracks[0]["keyframes"][0]["frame"] == 0
     assert tracks[0]["keyframes"][-1]["frame"] == 59
+
+
+def test_fuse_or_nms_merges_contained_half_plate_into_full_plate() -> None:
+    from core.detectors.plate_detector import fuse_or_nms_boxes
+
+    # Half-plate box has higher confidence (0.75) inside full-plate box (0.60)
+    boxes = np.array(
+        [
+            [100.0, 200.0, 125.0, 218.0],  # half plate
+            [100.0, 200.0, 155.0, 218.0],  # full plate
+        ],
+        dtype=np.float32,
+    )
+    scores = np.array([0.75, 0.60], dtype=np.float32)
+    fused = fuse_or_nms_boxes(boxes, scores, iou_thres=0.45, containment_thres=0.70)
+    assert len(fused) == 1
+    box, score, _ = fused[0]
+    assert score == 0.75
+    assert box == [100.0, 200.0, 155.0, 218.0]
+
+
+def test_vehicle_tracks_deduplicated_for_overlapping_car_and_truck() -> None:
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    for f in range(30):
+        # Two overlapping vehicle detections (IoU ~0.95) on same car
+        v1 = [200.0, 300.0, 400.0, 500.0]
+        v2 = [202.0, 302.0, 398.0, 498.0]
+        tracker.update(f, [], vehicles=[v1, v2] if 5 <= f <= 25 else [v1])
+
+    tracker.finalize(total_frames=30)
+    vtracks = tracker.get_vehicle_tracks(total_frames=30)
+    assert len(vtracks) == 1

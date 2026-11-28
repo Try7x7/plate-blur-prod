@@ -51,6 +51,7 @@
     </div>
     <div class="controls">
       <label class="toggle"><input type="checkbox" id="showVehicles" checked onchange="drawOverlay()" /> 显示车辆框</label>
+      <label class="toggle"><input type="checkbox" id="showRaw" onchange="drawOverlay()" /> 显示原始检测</label>
       <button id="modeBtn" class="active" onclick="toggleDrawMode()">拉框模式：往选中轨迹加关键帧</button>
       <button onclick="clearNearbyAuto()">清空附近自动点</button>
       <button class="danger" onclick="toggleSelectedEnabled()">禁用/启用 (Del)</button>
@@ -92,6 +93,7 @@
     const statusMsg = document.getElementById('statusMsg');
 
     let tracksData = null;
+    let rawDetections = {};
     let currentFrame = 0;
     let exactMode = false;
     let exactImg = null;
@@ -108,6 +110,10 @@
       if (!videoId) { statusMsg.textContent = '缺少视频 ID'; return; }
       document.getElementById('titleLabel').textContent = videoId;
       tracksData = await (await fetch(`/api/videos/${encodeURIComponent(videoId)}/tracks`)).json();
+      try {
+        const rawJson = await (await fetch(`/api/videos/${encodeURIComponent(videoId)}/raw-detections`)).json();
+        rawDetections = rawJson.frames || {};
+      } catch (_e) { rawDetections = {}; }
       if (!tracksData.vehicle_tracks) tracksData.vehicle_tracks = [];
       scrubber.max = Math.max(0, totalFrames() - 1);
       if (tracksData.tracks.length > 0) selectedTrackId = tracksData.tracks[0].id;
@@ -210,6 +216,22 @@
           ctx.fillStyle = COLORS.vehicle;
           ctx.font = '13px sans-serif';
           ctx.fillText(`#V${vt.id} vehicle`, x1 + 4, Math.max(14, y1 + 16));
+          ctx.restore();
+        }
+      }
+
+      // Draw raw detections debug boxes
+      if (document.getElementById('showRaw').checked) {
+        for (const rd of (rawDetections[String(currentFrame)] || [])) {
+          const [x1, y1, x2, y2] = [rd.box[0]*canvas.width, rd.box[1]*canvas.height, rd.box[2]*canvas.width, rd.box[3]*canvas.height];
+          ctx.save();
+          ctx.strokeStyle = '#f472b6';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 3]);
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.fillStyle = '#f472b6';
+          ctx.font = '11px monospace';
+          ctx.fillText(`${rd.source}:${rd.conf.toFixed(2)}`, x1 + 2, y2 + 12);
           ctx.restore();
         }
       }

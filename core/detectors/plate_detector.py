@@ -67,6 +67,57 @@ def nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thres: float) -> list[i
     return keep
 
 
+def fuse_or_nms_boxes(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    iou_thres: float,
+    containment_thres: float = 0.70,
+) -> list[tuple[list[float], float, int]]:
+    """Fuse contained overlapping boxes (union) so half-plates do not suppress full plates."""
+    if len(boxes) == 0:
+        return []
+    order = scores.argsort()[::-1].tolist()
+    used = [False] * len(boxes)
+    results: list[tuple[list[float], float, int]] = []
+
+    for i in order:
+        if used[i]:
+            continue
+        used[i] = True
+        cur = boxes[i].astype(np.float64).copy()
+        best_score = float(scores[i])
+
+        for j in order:
+            if used[j]:
+                continue
+            b = boxes[j].astype(np.float64)
+            xx1 = max(cur[0], b[0])
+            yy1 = max(cur[1], b[1])
+            xx2 = min(cur[2], b[2])
+            yy2 = min(cur[3], b[3])
+            inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+            if inter <= 0.0:
+                continue
+            area_cur = max(1e-6, (cur[2] - cur[0]) * (cur[3] - cur[1]))
+            area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+            iou = inter / (area_cur + area_b - inter)
+            containment = inter / min(area_cur, area_b)
+
+            if iou >= iou_thres or containment >= containment_thres:
+                used[j] = True
+                if containment >= containment_thres:
+                    union = np.array(
+                        [min(cur[0], b[0]), min(cur[1], b[1]), max(cur[2], b[2]), max(cur[3], b[3])]
+                    )
+                    uw = max(1.0, union[2] - union[0])
+                    uh = max(1.0, union[3] - union[1])
+                    if config.MIN_PLATE_ASPECT <= (uw / uh) <= config.MAX_PLATE_ASPECT:
+                        cur = union
+
+        results.append((cur.tolist(), best_score, i))
+    return results
+
+
 def decode_yolo(
     raw_output: np.ndarray,
     orig_shape: tuple[int, int],
@@ -75,6 +126,7 @@ def decode_yolo(
     conf_thres: float,
     iou_thres: float,
     allowed_classes: frozenset[int] | None = None,
+    class_agnostic: bool = False,
 ) -> list[tuple[int, float, list[float]]]:
     """Decode YOLO [1, 4+C, N] output into (cls_id, conf, [x1, y1, x2, y2])."""
     preds = raw_output[0]
@@ -98,9 +150,12 @@ def decode_yolo(
     cx, cy, w, h = boxes_xywh[:, 0], boxes_xywh[:, 1], boxes_xywh[:, 2], boxes_xywh[:, 3]
     boxes_xyxy = np.stack([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0], axis=1)
 
-    max_wh = 7680.0
-    offsets = cls_ids.astype(np.float32)[:, None] * max_wh
-    keep = nms_boxes(boxes_xyxy + offsets, confs, iou_thres)
+    if class_agnostic:
+        keep = nms_boxes(boxes_xyxy, confs, iou_thres)
+    else:
+        max_wh = 7680.0
+        offsets = cls_ids.astype(np.float32)[:, None] * max_wh
+        keep = nms_boxes(boxes_xyxy + offsets, confs, iou_thres)
 
     orig_h, orig_w = orig_shape
     dw, dh = pad
@@ -166,12 +221,13 @@ class PlateDetector(BaseDetector):
             conf_thres=config.VEHICLE_CONF_THRES,
             iou_thres=0.45,
             allowed_classes=config.VEHICLE_CLASS_IDS,
+            class_agnostic=True,
         )
         return [box for _, _, box in decoded]
 
     def detect(self, frame: np.ndarray, context: dict[str, Any]) -> list[Detection]:
         h, w = frame.shape[:2]
-        candidates: list[tuple[float, list[float]]] = []
+        candidates: list[tuple[float, list[float], str]] = []
 
         # 1. Vehicle detection + zoomed crop pass
         if self.high_precision and self.vehicle_sess is not None:
@@ -194,33 +250,45 @@ class PlateDetector(BaseDetector):
                     if box_area > crop_area * config.VEHICLE_MAX_PLATE_AREA_RATIO:
                         continue
                     candidates.append(
-                        (conf, [box[0] + cx1, box[1] + cy1, box[2] + cx1, box[3] + cy1])
+                        (conf, [box[0] + cx1, box[1] + cy1, box[2] + cx1, box[3] + cy1], "crop")
                     )
 
         # 2. Full-frame pass
-        candidates.extend(self._run_plate(frame))
+        for conf, box in self._run_plate(frame):
+            candidates.append((conf, box, "full"))
 
         # 3. Optional horizontal flip TTA on full frame
         if self.flip_tta:
             flipped = cv2.flip(frame, 1)
             for conf, box in self._run_plate(flipped):
-                candidates.append((conf, [w - box[2], box[1], w - box[0], box[3]]))
+                candidates.append((conf, [w - box[2], box[1], w - box[0], box[3]], "flip"))
 
         if not candidates:
+            context["raw_plates"] = []
             return []
 
-        boxes_arr = np.array([b for _, b in candidates], dtype=np.float32)
-        scores_arr = np.array([c for c, _ in candidates], dtype=np.float32)
-        keep = nms_boxes(boxes_arr, scores_arr, self.plate_iou)
+        context["raw_plates"] = [
+            {"box": b, "conf": round(c, 4), "source": s} for c, b, s in candidates
+        ]
+
+        boxes_arr = np.array([b for _, b, _ in candidates], dtype=np.float32)
+        scores_arr = np.array([c for c, _, _ in candidates], dtype=np.float32)
+        fused = fuse_or_nms_boxes(boxes_arr, scores_arr, self.plate_iou)
 
         # Filter detections against detected vehicles (reject oversized or roof false positives)
         vehicles = context.get("vehicles") or []
         results: list[Detection] = []
-        for i in keep:
-            bx = boxes_arr[i].tolist()
+        for bx, sc, orig_idx in fused:
             if vehicles and self._is_invalid_in_vehicle(bx, vehicles):
                 continue
-            results.append(Detection(category=self.category, box=bx, conf=float(scores_arr[i])))
+            results.append(
+                Detection(
+                    category=self.category,
+                    box=bx,
+                    conf=sc,
+                    source=candidates[orig_idx][2],
+                )
+            )
         return results
 
     @staticmethod

@@ -84,6 +84,15 @@ def _tracks_path(video_id: str) -> Path:
     return p
 
 
+def _raw_detections_path(video_id: str) -> Path:
+    vid = _safe_video_id(video_id)
+    stem = Path(vid).stem if Path(vid).suffix.lower() in VIDEO_EXTS else vid
+    p = (TRACKS_DIR / f"{stem}.raw_detections.json").resolve()
+    if p.parent != TRACKS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid raw detections path")
+    return p
+
+
 def _output_path(video_id: str) -> Path:
     vid = _safe_video_id(video_id)
     stem = Path(vid).stem if Path(vid).suffix.lower() in VIDEO_EXTS else vid
@@ -489,6 +498,15 @@ def put_tracks(video_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     tr_path = _tracks_path(video_id)
     save_tracks_atomic(tr_path, payload)
     return load_tracks(tr_path)
+
+
+@app.get("/api/videos/{video_id}/raw-detections", dependencies=[Depends(_require_auth)])
+def get_raw_detections(video_id: str) -> dict[str, Any]:
+    _resolve_input_video(video_id)
+    rp = _raw_detections_path(video_id)
+    if rp.is_file():
+        return json.loads(rp.read_text(encoding="utf-8"))
+    return {"frames": {}}
 
 
 @app.post("/api/videos/{video_id}/render", dependencies=[Depends(_require_auth)])

@@ -311,7 +311,39 @@ class MultiTargetTracker:
                 vt.add(frame_idx, v_dets[di].box, 1.0)
                 self._vehicle_tracks.append(vt)
 
+    def _dedupe_vehicle_tracks(self) -> list[_ActiveTrack]:
+        """Deduplicate overlapping vehicle tracks (e.g. car/truck on the same vehicle)."""
+        valid = [vt for vt in self._vehicle_tracks if len(vt.observations) >= 2]
+        if len(valid) <= 1:
+            return valid
+        ordered = sorted(valid, key=lambda t: len(t.observations), reverse=True)
+        kept: list[_ActiveTrack] = []
+        for cand in ordered:
+            c_frames = set(cand.observations)
+            merged = False
+            for base in kept:
+                shared = sorted(c_frames & set(base.observations))
+                if not shared or len(shared) / len(c_frames) < 0.60:
+                    continue
+                step = max(1, len(shared) // 20)
+                ious = [
+                    self._box_iou_norm(base.observations[f], cand.observations[f])
+                    for f in shared[::step]
+                ]
+                if ious and float(np.mean(ious)) >= 0.65:
+                    # Merge any non-overlapping frames from shorter track into longer track
+                    for f, box in cand.observations.items():
+                        if f not in base.observations:
+                            base.observations[f] = box
+                    base.last_frame = max(base.last_frame, cand.last_frame)
+                    merged = True
+                    break
+            if not merged:
+                kept.append(cand)
+        return kept
+
     def _build_dense_vehicles(self, total_frames: int) -> dict[int, dict[int, list[float]]]:
+        self._vehicle_tracks = self._dedupe_vehicle_tracks()
         dense_map: dict[int, dict[int, list[float]]] = {}
         for vt in self._vehicle_tracks:
             if len(vt.observations) < 2:
@@ -482,10 +514,21 @@ class MultiTargetTracker:
             ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
             return ratio <= max_ratio
 
+        def _aspect_similar(
+            v_ref: list[float], v_cur: list[float], max_ratio: float = 1.45
+        ) -> bool:
+            ar_ref = max(1.0, v_ref[2] - v_ref[0]) / max(1.0, v_ref[3] - v_ref[1])
+            ar_cur = max(1.0, v_cur[2] - v_cur[0]) / max(1.0, v_cur[3] - v_cur[1])
+            ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
+            return ratio <= max_ratio
+
+        max_ext = config.VEHICLE_ANCHOR_EXTEND_FRAMES
+        limit = total_frames if max_ext <= 0 else max_ext
+
         first_f = frames[0]
         if first_f in rel_obs and first_f in vframes:
             v_ref = vframes[first_f]
-            for step in range(1, config.VEHICLE_ANCHOR_EXTEND_FRAMES + 1):
+            for step in range(1, limit + 1):
                 f = first_f - step
                 if f < 0 or f not in vframes:
                     break
@@ -498,7 +541,7 @@ class MultiTargetTracker:
         last_f = frames[-1]
         if last_f in rel_obs and last_f in vframes:
             v_ref = vframes[last_f]
-            for step in range(1, config.VEHICLE_ANCHOR_EXTEND_FRAMES + 1):
+            for step in range(1, limit + 1):
                 f = last_f + step
                 if (total_frames > 0 and f >= total_frames) or f not in vframes:
                     break

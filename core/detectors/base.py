@@ -16,6 +16,7 @@ class Detection:
     category: str
     box: list[float]  # [x1, y1, x2, y2] in pixels
     conf: float
+    source: str = ""
 
 
 class BaseDetector(ABC):

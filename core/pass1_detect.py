@@ -56,6 +56,7 @@ def run_pass1(
 
     frame_bytes = info.width * info.height * 3
     frame_idx = 0
+    raw_detections_by_frame: dict[str, list[dict[str, Any]]] = {}
     try:
         while True:
             raw = reader.stdout.read(frame_bytes) if reader.stdout else b""
@@ -66,6 +67,21 @@ def run_pass1(
             all_dets = []
             for det in detectors:
                 all_dets.extend(det.detect(frame, context))
+            raw_plates = context.get("raw_plates") or []
+            if raw_plates:
+                raw_detections_by_frame[str(frame_idx)] = [
+                    {
+                        "box": [
+                            round(rp["box"][0] / info.width, 5),
+                            round(rp["box"][1] / info.height, 5),
+                            round(rp["box"][2] / info.width, 5),
+                            round(rp["box"][3] / info.height, 5),
+                        ],
+                        "conf": rp["conf"],
+                        "source": rp["source"],
+                    }
+                    for rp in raw_plates
+                ]
             filtered = filter_detections(frame, all_dets)
             tracker.update(frame_idx, filtered, vehicles=context.get("vehicles"))
             frame_idx += 1
@@ -101,6 +117,24 @@ def run_pass1(
     existing = load_tracks(tracks_path) if tracks_path.exists() else None
     merged = merge_auto_tracks(existing, new_payload)
     save_tracks_atomic(tracks_path, merged)
+
+    raw_path = tracks_path.with_name(
+        tracks_path.name.replace(".tracks.json", ".raw_detections.json")
+        if tracks_path.name.endswith(".tracks.json")
+        else f"{tracks_path.stem}.raw_detections.json"
+    )
+    raw_path.write_text(
+        json.dumps(
+            {
+                "video_file": input_path.name,
+                "width": info.width,
+                "height": info.height,
+                "frames": raw_detections_by_frame,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     return merged
 
 
