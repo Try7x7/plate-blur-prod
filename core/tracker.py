@@ -9,7 +9,9 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 import config
+from core.cmc import warp_box
 from core.detectors.base import Detection
+from core.smoothing import reject_relative_outliers, smooth_dense_track
 
 
 def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
@@ -78,11 +80,18 @@ def _associate(
     dets: list[Detection],
     frame_idx: int,
     iou_thres: float = 0.20,
+    cmc_affine: np.ndarray | None = None,
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
     if not tracks or not dets:
         return [], list(range(len(tracks))), list(range(len(dets)))
 
-    t_boxes = np.array([t.predict(frame_idx) for t in tracks], dtype=np.float32)
+    preds = [
+        warp_box(t.predict(frame_idx), cmc_affine)
+        if cmc_affine is not None
+        else t.predict(frame_idx)
+        for t in tracks
+    ]
+    t_boxes = np.array(preds, dtype=np.float32)
     d_boxes = np.array([d.box for d in dets], dtype=np.float32)
     ious = _iou_matrix(t_boxes, d_boxes)
     dists = _center_dist_matrix(t_boxes, d_boxes)
@@ -167,81 +176,6 @@ def fill_and_extrapolate(
             dense[f] = _clamp_pixel_box(box, width, height)
 
     return dense
-
-
-def smooth_dense_track(
-    dense: dict[int, list[float]],
-    width: int,
-    height: int,
-    center_win: int = 5,
-    size_win: int = 15,
-) -> dict[int, list[float]]:
-    """Split-window zero-phase smoothing: short window for center, longer median+tri for size."""
-    frames = sorted(dense)
-    if len(frames) < 3:
-        return dense
-
-    segments: list[list[int]] = [[frames[0]]]
-    for f in frames[1:]:
-        if f == segments[-1][-1] + 1:
-            segments[-1].append(f)
-        else:
-            segments.append([f])
-
-    def _tri_smooth(x: np.ndarray, win: int) -> np.ndarray:
-        r = win // 2
-        w = np.concatenate([np.arange(1, r + 2), np.arange(r, 0, -1)]).astype(np.float32)
-        out = np.empty_like(x)
-        n = len(x)
-        for i in range(n):
-            lo, hi = max(0, i - r), min(n, i + r + 1)
-            ws = w[r - (i - lo) : r + (hi - i)]
-            out[i] = float(np.dot(x[lo:hi], ws) / np.sum(ws))
-        return out
-
-    def _med_smooth(x: np.ndarray, win: int) -> np.ndarray:
-        r = win // 2
-        out = np.empty_like(x)
-        n = len(x)
-        for i in range(n):
-            lo, hi = max(0, i - r), min(n, i + r + 1)
-            out[i] = float(np.median(x[lo:hi]))
-        return out
-
-    smoothed: dict[int, list[float]] = {}
-    for seg in segments:
-        if len(seg) < 3:
-            for f in seg:
-                smoothed[f] = list(dense[f])
-            continue
-        arr = np.array([dense[f] for f in seg], dtype=np.float32)
-        cx = (arr[:, 0] + arr[:, 2]) * 0.5
-        cy = (arr[:, 1] + arr[:, 3]) * 0.5
-        bw = arr[:, 2] - arr[:, 0]
-        bh = arr[:, 3] - arr[:, 1]
-
-        scx = _tri_smooth(cx, center_win)
-        scy = _tri_smooth(cy, center_win)
-        eff_sz_win = min(size_win, len(seg) if len(seg) % 2 == 1 else len(seg) - 1)
-        if eff_sz_win >= 5:
-            sbw = _tri_smooth(_med_smooth(bw, eff_sz_win), eff_sz_win)
-            sbh = _tri_smooth(_med_smooth(bh, eff_sz_win), eff_sz_win)
-        else:
-            sbw = _tri_smooth(bw, center_win)
-            sbh = _tri_smooth(bh, center_win)
-
-        for i, f in enumerate(seg):
-            smoothed[f] = _clamp_pixel_box(
-                [
-                    float(scx[i] - sbw[i] * 0.5),
-                    float(scy[i] - sbh[i] * 0.5),
-                    float(scx[i] + sbw[i] * 0.5),
-                    float(scy[i] + sbh[i] * 0.5),
-                ],
-                width,
-                height,
-            )
-    return smoothed
 
 
 def simplify_to_keyframes(
@@ -338,6 +272,7 @@ class MultiTargetTracker:
         frame_idx: int,
         detections: list[Detection],
         vehicles: list[list[float]] | None = None,
+        cmc_affine: np.ndarray | None = None,
     ) -> None:
         by_cat: dict[str, list[Detection]] = {}
         for det in detections:
@@ -349,12 +284,12 @@ class MultiTargetTracker:
             high = [d for d in cat_dets if d.conf >= config.TRACK_HIGH_CONF]
             low = [d for d in cat_dets if config.TRACK_LOW_CONF <= d.conf < config.TRACK_HIGH_CONF]
 
-            matched_hi, unm_t, unm_d_hi = _associate(active, high, frame_idx)
+            matched_hi, unm_t, unm_d_hi = _associate(active, high, frame_idx, cmc_affine=cmc_affine)
             for ti, di in matched_hi:
                 active[ti].add(frame_idx, high[di].box, high[di].conf)
 
             rem_tracks = [active[ti] for ti in unm_t]
-            matched_lo, _, unm_d_lo = _associate(rem_tracks, low, frame_idx)
+            matched_lo, _, unm_d_lo = _associate(rem_tracks, low, frame_idx, cmc_affine=cmc_affine)
             for rti, di in matched_lo:
                 rem_tracks[rti].add(frame_idx, low[di].box, low[di].conf)
 
@@ -378,7 +313,9 @@ class MultiTargetTracker:
                 for t in self._vehicle_tracks
                 if frame_idx - t.last_frame <= config.VEHICLE_TRACK_MAX_GAP
             ]
-            matched_v, _, unm_v = _associate(v_active, v_dets, frame_idx, iou_thres=0.3)
+            matched_v, _, unm_v = _associate(
+                v_active, v_dets, frame_idx, iou_thres=0.3, cmc_affine=cmc_affine
+            )
             for ti, di in matched_v:
                 v_active[ti].add(frame_idx, v_dets[di].box, 1.0)
             for di in unm_v:
@@ -564,10 +501,16 @@ class MultiTargetTracker:
                 or vbox[3] >= self.height - margin
             )
 
-        # Canonical relative size protection (90th percentile on non-edge-clipped frames)
+        # Reject vehicle-relative outliers (Hampel) before canonical size & interpolation
         interior_rels = {
             f: r for f, r in rel_obs.items() if f in vframes and not _is_edge_clipped(vframes[f])
         }
+        cleaned_interior = reject_relative_outliers(interior_rels)
+        dropped_outliers = set(interior_rels) - set(cleaned_interior)
+        for f in dropped_outliers:
+            rel_obs.pop(f, None)
+        interior_rels = cleaned_interior
+
         if len(interior_rels) >= 3:
             rws = [r[2] - r[0] for r in interior_rels.values()]
             rhs = [r[3] - r[1] for r in interior_rels.values()]
@@ -594,15 +537,39 @@ class MultiTargetTracker:
                         new_rcy + new_rh * 0.5,
                     ]
 
+        # Stable pixel height before left/right edge exit (prevents vertical shrink on exit)
+        interior_frames_sorted = sorted(interior_rels)
+        last_interior_h = (
+            float(
+                observations[interior_frames_sorted[-1]][3]
+                - observations[interior_frames_sorted[-1]][1]
+            )
+            if interior_frames_sorted
+            else None
+        )
+
+        valid_frames = [f for f in frames if f not in dropped_outliers]
         dense: dict[int, list[float]] = {}
-        for f in frames:
+        for f in valid_frames:
             if f in rel_obs and f in vframes and not _is_edge_clipped(vframes[f]):
                 proj = _project(rel_obs[f], vframes[f])
                 dense[f] = proj if proj is not None else list(observations[f])
             else:
-                dense[f] = list(observations[f])
+                box = list(observations[f])
+                # Preserve pre-exit height on horizontal left/right edge exit
+                if (
+                    last_interior_h is not None
+                    and f in vframes
+                    and (vframes[f][0] <= 4.0 or vframes[f][2] >= self.width - 4.0)
+                    and (box[3] - box[1]) < 0.85 * last_interior_h
+                ):
+                    cy = (box[1] + box[3]) * 0.5
+                    box[1] = cy - last_interior_h * 0.5
+                    box[3] = cy + last_interior_h * 0.5
+                    box = _clamp_pixel_box(box, self.width, self.height)
+                dense[f] = box
 
-        for f0, f1 in zip(frames, frames[1:], strict=False):
+        for f0, f1 in zip(valid_frames, valid_frames[1:], strict=False):
             gap = f1 - f0
             if gap <= 1:
                 continue

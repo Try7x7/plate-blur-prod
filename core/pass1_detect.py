@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+import config
+from core.cmc import CameraMotionEstimator
 from core.detectors.base import BaseDetector
 from core.detectors.face_detector import FaceDetector
 from core.detectors.plate_detector import PlateDetector
@@ -48,6 +50,7 @@ def run_pass1(
     info = probe_video(input_path)
     detectors = _build_detectors(targets, high_precision=high_precision, flip_tta=flip_tta)
     tracker = MultiTargetTracker(width=info.width, height=info.height)
+    cmc = CameraMotionEstimator(scale=config.CMC_SCALE) if config.ENABLE_CMC else None
 
     reader = start_reader_proc(input_path, info.fps)
     stderr_chunks: list[bytes] = []
@@ -83,7 +86,13 @@ def run_pass1(
                     for rp in raw_plates
                 ]
             filtered = filter_detections(frame, all_dets)
-            tracker.update(frame_idx, filtered, vehicles=context.get("vehicles"))
+            affine = cmc.estimate(frame, exclude_boxes=context.get("vehicles")) if cmc else None
+            tracker.update(
+                frame_idx,
+                filtered,
+                vehicles=context.get("vehicles"),
+                cmc_affine=affine,
+            )
             frame_idx += 1
             if frame_idx % 5 == 0 or frame_idx == info.total_frames:
                 total_hint = max(frame_idx, info.total_frames)

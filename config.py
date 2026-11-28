@@ -59,6 +59,10 @@ VEHICLE_ANCHOR_EXTEND_FRAMES = (
 )
 UNANCHORED_PLATE_MIN_WIDTH = 80.0
 
+# Camera Motion Compensation (BoT-SORT sparse optical flow)
+ENABLE_CMC = True
+CMC_SCALE = 0.25
+
 # Quality review heuristics
 REVIEW_MIN_VEHICLE_FRAMES = 15
 REVIEW_MIN_VEHICLE_AREA_RATIO = 0.02

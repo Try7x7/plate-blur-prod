@@ -1,0 +1,92 @@
+"""Sparse optical-flow Camera Motion Compensation (BoT-SORT style CMC)."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+IDENTITY_AFFINE = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+
+
+def warp_box(box: list[float], affine: np.ndarray) -> list[float]:
+    """Warp an xyxy pixel box using a 2x3 affine matrix."""
+    x1, y1, x2, y2 = box
+    corners = np.array(
+        [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
+        dtype=np.float64,
+    )
+    warped = corners @ affine.astype(np.float64).T
+    return [
+        float(np.min(warped[:, 0])),
+        float(np.min(warped[:, 1])),
+        float(np.max(warped[:, 0])),
+        float(np.max(warped[:, 1])),
+    ]
+
+
+class CameraMotionEstimator:
+    """Estimate frame-to-frame 2D affine camera motion on background features."""
+
+    def __init__(self, scale: float = 0.25, max_corners: int = 150) -> None:
+        self.scale = scale
+        self.max_corners = max_corners
+        self._prev_gray: np.ndarray | None = None
+
+    def _build_mask(
+        self, shape: tuple[int, int], exclude_boxes: list[list[float]] | None
+    ) -> np.ndarray | None:
+        if not exclude_boxes:
+            return None
+        h, w = shape
+        mask = np.full((h, w), 255, dtype=np.uint8)
+        for bx1, by1, bx2, by2 in exclude_boxes:
+            x1 = max(0, int(bx1 * self.scale))
+            y1 = max(0, int(by1 * self.scale))
+            x2 = min(w, int(bx2 * self.scale))
+            y2 = min(h, int(by2 * self.scale))
+            if x2 > x1 and y2 > y1:
+                mask[y1:y2, x1:x2] = 0
+        return mask
+
+    def estimate(
+        self,
+        frame: np.ndarray,
+        exclude_boxes: list[list[float]] | None = None,
+    ) -> np.ndarray:
+        """Estimate 2x3 affine transform from previous frame to current frame."""
+        small = cv2.resize(frame, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+        if self._prev_gray is None or self._prev_gray.shape != gray.shape:
+            self._prev_gray = gray
+            return IDENTITY_AFFINE.copy()
+
+        mask = self._build_mask(self._prev_gray.shape, exclude_boxes)
+        pts = cv2.goodFeaturesToTrack(
+            self._prev_gray,
+            maxCorners=self.max_corners,
+            qualityLevel=0.01,
+            minDistance=10,
+            mask=mask,
+        )
+        affine = IDENTITY_AFFINE.copy()
+        if pts is not None and len(pts) >= 6:
+            nxt, status, _ = cv2.calcOpticalFlowPyrLK(self._prev_gray, gray, pts, None)
+            if nxt is not None and status is not None:
+                good = status.ravel() == 1
+                if int(np.count_nonzero(good)) >= 6:
+                    m, _ = cv2.estimateAffinePartial2D(
+                        pts[good], nxt[good], method=cv2.RANSAC, ransacReprojThreshold=3.0
+                    )
+                    if m is not None and np.all(np.isfinite(m)):
+                        # Scale translation back to full-resolution pixels
+                        m_full = m.astype(np.float32)
+                        m_full[0, 2] /= self.scale
+                        m_full[1, 2] /= self.scale
+                        # Guard against degenerate scale estimates
+                        det_scale = float(np.hypot(m_full[0, 0], m_full[0, 1]))
+                        if 0.85 <= det_scale <= 1.15:
+                            affine = m_full
+
+        self._prev_gray = gray
+        return affine
