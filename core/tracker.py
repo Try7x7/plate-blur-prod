@@ -474,21 +474,35 @@ class MultiTargetTracker:
                     alpha = (f - f0) / gap
                     dense[f] = ((1.0 - alpha) * b0 + alpha * b1).tolist()
 
+        def _aspect_similar(
+            v_ref: list[float], v_cur: list[float], max_ratio: float = 1.45
+        ) -> bool:
+            ar_ref = max(1.0, v_ref[2] - v_ref[0]) / max(1.0, v_ref[3] - v_ref[1])
+            ar_cur = max(1.0, v_cur[2] - v_cur[0]) / max(1.0, v_cur[3] - v_cur[1])
+            ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
+            return ratio <= max_ratio
+
         first_f = frames[0]
-        if first_f in rel_obs:
+        if first_f in rel_obs and first_f in vframes:
+            v_ref = vframes[first_f]
             for step in range(1, config.VEHICLE_ANCHOR_EXTEND_FRAMES + 1):
                 f = first_f - step
                 if f < 0 or f not in vframes:
+                    break
+                if not _aspect_similar(v_ref, vframes[f]):
                     break
                 proj = _project(rel_obs[first_f], vframes[f])
                 if proj is not None:
                     dense[f] = proj
 
         last_f = frames[-1]
-        if last_f in rel_obs:
+        if last_f in rel_obs and last_f in vframes:
+            v_ref = vframes[last_f]
             for step in range(1, config.VEHICLE_ANCHOR_EXTEND_FRAMES + 1):
                 f = last_f + step
                 if (total_frames > 0 and f >= total_frames) or f not in vframes:
+                    break
+                if not _aspect_similar(v_ref, vframes[f]):
                     break
                 proj = _project(rel_obs[last_f], vframes[f])
                 if proj is not None:
