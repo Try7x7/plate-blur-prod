@@ -21,7 +21,7 @@ _PLATE_V1L = MODELS_DIR / "plate_v1l.onnx"
 _PLATE_V1M = MODELS_DIR / "plate_v1m.onnx"
 PLATE_MODEL = _PLATE_V1L if _PLATE_V1L.is_file() else _PLATE_V1M
 PLATE_IMGSZ = 640 if PLATE_MODEL == _PLATE_V1L else 960
-PLATE_CONF_THRES = 0.15  # Low entry threshold for ByteTrack
+PLATE_CONF_THRES = 0.25  # Entry threshold for ByteTrack
 PLATE_IOU_THRES = 0.45
 
 # High-precision detection pipeline
@@ -40,9 +40,9 @@ DEFAULT_PAD_X = 0.20
 DEFAULT_PAD_Y = 0.28
 
 # Tracker & keyframe simplification
-TRACK_HIGH_CONF = 0.25
-TRACK_LOW_CONF = 0.15
-TRACK_MIN_HITS_IF_LOW_CONF = 2
+TRACK_HIGH_CONF = 0.38
+TRACK_LOW_CONF = 0.25
+TRACK_MIN_HITS_IF_LOW_CONF = 3
 TRACK_MAX_GAP = 15
 TRACK_EXTRAPOLATE_FRAMES = 4
 KEYFRAME_STRIDE = 5
