@@ -453,6 +453,7 @@ def get_tracks(video_id: str) -> dict[str, Any]:
         "needs_review": False,
         "review_reasons": [],
         "tracks": [],
+        "vehicle_tracks": [],
     }
 
 

@@ -225,7 +225,11 @@ def simplify_to_keyframes(
     return keyframes
 
 
-def interpolate_box_at_frame(keyframes: list[dict[str, Any]], frame_idx: int) -> list[float] | None:
+def interpolate_box_at_frame(
+    keyframes: list[dict[str, Any]],
+    frame_idx: int,
+    max_gap: int | None = config.TRACK_MAX_GAP + 1,
+) -> list[float] | None:
     """Interpolate normalized [x1, y1, x2, y2] at `frame_idx` from sorted keyframes."""
     if not keyframes:
         return None
@@ -237,7 +241,7 @@ def interpolate_box_at_frame(keyframes: list[dict[str, Any]], frame_idx: int) ->
         if kf["frame"] > frame_idx:
             prev = keyframes[i - 1]
             gap = kf["frame"] - prev["frame"]
-            if gap > config.TRACK_MAX_GAP + 1:
+            if max_gap is not None and gap > max_gap:
                 return None
             alpha = (frame_idx - prev["frame"]) / gap
             return [(1.0 - alpha) * prev["box"][j] + alpha * kf["box"][j] for j in range(4)]
@@ -381,3 +385,34 @@ class MultiTargetTracker:
 
         needs_review = len(review_reasons) > 0
         return tracks_out, needs_review, review_reasons
+
+    def get_vehicle_tracks(self, total_frames: int) -> list[dict[str, Any]]:
+        """Export tracked vehicles as normalized keyframe tracks for editor debugging."""
+        out: list[dict[str, Any]] = []
+        for vt in self._vehicle_tracks:
+            if len(vt.observations) < 2:
+                continue
+            dense = fill_and_extrapolate(
+                vt.observations,
+                self.width,
+                self.height,
+                total_frames,
+                max_gap=5,
+                extrapolate_frames=0,
+            )
+            keyframes = simplify_to_keyframes(dense, self.width, self.height, stride=5)
+            if not keyframes:
+                continue
+            out.append(
+                {
+                    "id": vt.track_id,
+                    "category": "vehicle",
+                    "source": "auto",
+                    "enabled": False,
+                    "blur_style": "none",
+                    "pad_x": 0.0,
+                    "pad_y": 0.0,
+                    "keyframes": keyframes,
+                }
+            )
+        return out

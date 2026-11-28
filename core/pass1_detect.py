@@ -84,6 +84,7 @@ def run_pass1(
         raise RuntimeError(f"FFmpeg decode failed (rc={rc}): {err}")
 
     tracks_out, needs_review, review_reasons = tracker.finalize(total_frames=frame_idx)
+    vehicle_tracks = tracker.get_vehicle_tracks(total_frames=frame_idx)
     new_payload = {
         "version": 2,
         "video_file": input_path.name,
@@ -95,6 +96,7 @@ def run_pass1(
         "needs_review": needs_review,
         "review_reasons": review_reasons,
         "tracks": tracks_out,
+        "vehicle_tracks": vehicle_tracks,
     }
     existing = load_tracks(tracks_path) if tracks_path.exists() else None
     merged = merge_auto_tracks(existing, new_payload)

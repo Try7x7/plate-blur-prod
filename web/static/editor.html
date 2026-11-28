@@ -5,31 +5,56 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VideoBlur Keyframe Editor</title>
   <style>
-    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0f172a; color:#f8fafc; display:flex; flex-direction:column; height:100vh; }
-    header { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; background:#0b1120; border-bottom:1px solid #334155; }
-    .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-    button, a.btn { background:#334155; color:#f8fafc; border:1px solid #475569; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:13px; text-decoration:none; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0f172a; color:#f8fafc; display:flex; flex-direction:column; height:100vh; overflow:hidden; }
+    header { display:flex; align-items:center; justify-content:space-between; padding:8px 16px; background:#0b1120; border-bottom:1px solid #334155; gap:8px; flex-wrap:wrap; }
+    .controls { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+    button, a.btn, label.toggle { background:#334155; color:#f8fafc; border:1px solid #475569; padding:5px 10px; border-radius:6px; cursor:pointer; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
+    button:hover, a.btn:hover { background:#475569; }
     button.primary { background:#0284c7; border-color:#0ea5e9; }
+    button.active { background:#38bdf8; color:#0f172a; border-color:#38bdf8; font-weight:600; }
     button.danger { background:#991b1b; border-color:#dc2626; }
-    .stage { position:relative; flex:1; display:flex; align-items:center; justify-content:center; overflow:hidden; background:#020617; }
+    .stage { position:relative; flex:1; min-height:220px; display:flex; align-items:center; justify-content:center; overflow:hidden; background:#020617; }
     video, canvas { position:absolute; max-width:100%; max-height:100%; }
     canvas { cursor:crosshair; }
-    footer { padding:8px 16px; background:#0b1120; border-top:1px solid #334155; font-size:12px; color:#94a3b8; display:flex; justify-content:space-between; }
+
+    /* Timeline panel */
+    .timeline-panel { height:210px; background:#0b1120; border-top:1px solid #334155; display:flex; flex-direction:column; }
+    .scrubber-bar { display:flex; align-items:center; gap:10px; padding:6px 14px; border-bottom:1px solid #1e293b; background:#111827; }
+    .scrubber-bar input[type=range] { flex:1; accent-color:#38bdf8; cursor:pointer; }
+    .lanes { flex:1; overflow-y:auto; padding:6px 14px; }
+    .lane { display:flex; align-items:center; gap:10px; height:26px; margin-bottom:4px; border-radius:4px; padding:0 6px; background:#1e293b; cursor:pointer; }
+    .lane.selected { outline:1px solid #38bdf8; background:#1e3a5f; }
+    .lane-label { width:175px; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; align-items:center; gap:6px; flex-shrink:0; }
+    .lane-track { position:relative; flex:1; height:14px; background:#0f172a; border-radius:3px; }
+    .lane-span { position:absolute; top:2px; height:10px; border-radius:2px; opacity:0.45; }
+    .lane-kf { position:absolute; top:2px; width:10px; height:10px; transform:translateX(-50%) rotate(45deg); border:1px solid #0f172a; cursor:pointer; }
+    .lane-playhead { position:absolute; top:0; bottom:0; width:2px; background:#f43f5e; pointer-events:none; }
+    footer { padding:5px 14px; background:#090d16; border-top:1px solid #1e293b; font-size:11px; color:#94a3b8; display:flex; justify-content:space-between; }
   </style>
 </head>
 <body>
   <header>
     <div class="controls">
-      <a class="btn" href="/">← 返回列表</a>
+      <a class="btn" href="/">← 列表</a>
       <strong id="titleLabel">加载中...</strong>
       <span id="frameLabel" style="font-family:monospace; color:#38bdf8;">Frame 0</span>
     </div>
     <div class="controls">
-      <button onclick="stepFrame(-1)">← 上一帧</button>
-      <button onclick="togglePlay()">播放 / 暂停</button>
-      <button onclick="stepFrame(1)">下一帧 →</button>
-      <button class="danger" onclick="toggleSelectedEnabled()">禁用/启用选中框 (Del)</button>
-      <button class="primary" onclick="saveAndRender()">保存并重新渲染</button>
+      <button onclick="stepFrame(-10)">« -10</button>
+      <button onclick="stepFrame(-1)">‹ -1</button>
+      <button onclick="togglePlay()">播放/暂停</button>
+      <button onclick="stepFrame(1)">+1 ›</button>
+      <button onclick="stepFrame(10)">+10 »</button>
+      <button onclick="jumpKeyframe(-1)">上个关键帧</button>
+      <button onclick="jumpKeyframe(1)">下个关键帧</button>
+    </div>
+    <div class="controls">
+      <label class="toggle"><input type="checkbox" id="showVehicles" checked onchange="drawOverlay()" /> 显示车辆框</label>
+      <button id="modeBtn" class="active" onclick="toggleDrawMode()">拉框模式：往选中轨迹加关键帧</button>
+      <button onclick="clearNearbyAuto()">清空附近自动点</button>
+      <button class="danger" onclick="toggleSelectedEnabled()">禁用/启用 (Del)</button>
+      <button class="primary" onclick="saveAndRender()">保存并重渲染</button>
     </div>
   </header>
 
@@ -38,13 +63,23 @@
     <canvas id="canvas"></canvas>
   </div>
 
+  <div class="timeline-panel">
+    <div class="scrubber-bar">
+      <span style="font-size:12px; color:#94a3b8;">时间轴</span>
+      <input type="range" id="scrubber" min="0" max="1" value="0" oninput="onScrubInput(this.value)" onchange="onScrubCommit(this.value)" />
+      <span id="timeLabel" style="font-family:monospace; font-size:12px; color:#cbd5e1;">0.00s</span>
+      <button onclick="newManualTrack()">+ 新建手动轨迹</button>
+    </div>
+    <div class="lanes" id="lanes"></div>
+  </div>
+
   <footer>
-    <span>操作提示：←/→ 0误差逐帧微调 · 拖四角修改关键帧 · 空白处拉框新建手动轨迹 · Delete 禁用/启用轨迹</span>
+    <span>提示：拖动时间轴或点击菱形关键帧快速跳转 · 选中轨迹后在目标帧拉框或拖四角即可插入关键帧，中间帧自动线性插值 · 虚线青框为 YOLO 车辆识别调试框</span>
     <span id="statusMsg">就绪</span>
   </footer>
 
   <script>
-    const COLORS = { plate: '#22c55e', face: '#3b82f6', sign: '#eab308' };
+    const COLORS = { plate: '#22c55e', face: '#3b82f6', sign: '#eab308', vehicle: '#06b6d4' };
     const params = new URLSearchParams(location.search);
     const videoId = params.get('id') || '';
 
@@ -52,6 +87,8 @@
     const canvas = document.getElementById('canvas');
     const ctx = canvas.getContext('2d');
     const frameLabel = document.getElementById('frameLabel');
+    const timeLabel = document.getElementById('timeLabel');
+    const scrubber = document.getElementById('scrubber');
     const statusMsg = document.getElementById('statusMsg');
 
     let tracksData = null;
@@ -60,20 +97,34 @@
     let exactImg = null;
     let selectedTrackId = null;
     let dragState = null;
+    let drawMode = 'add_kf'; // 'add_kf' | 'new_track'
+    let scrubTimer = null;
+
+    function totalFrames() {
+      return Math.max(1, tracksData?.total_frames || 1);
+    }
 
     async function init() {
       if (!videoId) { statusMsg.textContent = '缺少视频 ID'; return; }
       document.getElementById('titleLabel').textContent = videoId;
       tracksData = await (await fetch(`/api/videos/${encodeURIComponent(videoId)}/tracks`)).json();
+      if (!tracksData.vehicle_tracks) tracksData.vehicle_tracks = [];
+      scrubber.max = Math.max(0, totalFrames() - 1);
+      if (tracksData.tracks.length > 0) selectedTrackId = tracksData.tracks[0].id;
+
       video.src = `/api/videos/${encodeURIComponent(videoId)}/stream`;
       await new Promise(res => video.addEventListener('loadedmetadata', res, { once: true }));
       resizeCanvas();
+      renderTimeline();
       stepFrame(0, true);
+
       if ('requestVideoFrameCallback' in video) {
         const onVfc = (_now, meta) => {
           if (!exactMode && !video.paused) {
-            currentFrame = Math.round(meta.mediaTime * (tracksData.fps || 30));
+            currentFrame = Math.min(totalFrames() - 1, Math.round(meta.mediaTime * (tracksData.fps || 30)));
+            scrubber.value = currentFrame;
             drawOverlay();
+            updatePlayheads();
           }
           video.requestVideoFrameCallback(onVfc);
         };
@@ -97,14 +148,37 @@
     }
     window.addEventListener('resize', resizeCanvas);
 
-    function interpolateBox(kfs, f) {
+    function toggleDrawMode() {
+      drawMode = (drawMode === 'add_kf') ? 'new_track' : 'add_kf';
+      const btn = document.getElementById('modeBtn');
+      btn.textContent = drawMode === 'add_kf' ? '拉框模式：往选中轨迹加关键帧' : '拉框模式：新建手动轨迹';
+      btn.classList.toggle('active', drawMode === 'add_kf');
+    }
+
+    function newManualTrack() {
+      const maxId = tracksData.tracks.reduce((m, t) => Math.max(m, t.id), 0);
+      const tr = {
+        id: maxId + 1, category: 'plate', source: 'manual',
+        enabled: true, blur_style: 'gaussian', pad_x: 0.20, pad_y: 0.28,
+        keyframes: [],
+      };
+      tracksData.tracks.push(tr);
+      selectedTrackId = tr.id;
+      drawMode = 'add_kf';
+      document.getElementById('modeBtn').textContent = '拉框模式：往选中轨迹加关键帧';
+      document.getElementById('modeBtn').classList.add('active');
+      renderTimeline();
+      statusMsg.textContent = `已新建手动轨迹 #${tr.id}，请在画面拉框添加关键帧`;
+    }
+
+    function interpolateBox(kfs, f, maxGap = 100000) {
       if (!kfs || !kfs.length) return null;
       if (f < kfs[0].frame || f > kfs[kfs.length - 1].frame) return null;
       for (let i = 0; i < kfs.length; i++) {
         if (kfs[i].frame === f) return [...kfs[i].box];
         if (kfs[i].frame > f) {
           const p = kfs[i - 1], n = kfs[i];
-          if (n.frame - p.frame > 16) return null;
+          if (n.frame - p.frame > maxGap) return null;
           const a = (f - p.frame) / (n.frame - p.frame);
           return [0,1,2,3].map(j => (1 - a) * p.box[j] + a * n.box[j]);
         }
@@ -113,16 +187,41 @@
     }
 
     function drawOverlay() {
-      frameLabel.textContent = `Frame ${currentFrame} / ${tracksData.total_frames || '?'}`;
+      const fps = tracksData?.fps || 30;
+      frameLabel.textContent = `Frame ${currentFrame} / ${totalFrames() - 1}`;
+      timeLabel.textContent = `${(currentFrame / fps).toFixed(2)}s`;
+      scrubber.value = currentFrame;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (exactMode && exactImg) {
         ctx.drawImage(exactImg, 0, 0, canvas.width, canvas.height);
       }
+
+      // Draw vehicle debug boxes first
+      if (document.getElementById('showVehicles').checked) {
+        for (const vt of (tracksData?.vehicle_tracks || [])) {
+          const box = interpolateBox(vt.keyframes, currentFrame, 16);
+          if (!box) continue;
+          const [x1, y1, x2, y2] = [box[0]*canvas.width, box[1]*canvas.height, box[2]*canvas.width, box[3]*canvas.height];
+          ctx.save();
+          ctx.strokeStyle = COLORS.vehicle;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([8, 6]);
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.fillStyle = COLORS.vehicle;
+          ctx.font = '13px sans-serif';
+          ctx.fillText(`#V${vt.id} vehicle`, x1 + 4, Math.max(14, y1 + 16));
+          ctx.restore();
+        }
+      }
+
+      // Draw target tracks
       for (const tr of (tracksData?.tracks || [])) {
-        const box = interpolateBox(tr.keyframes, currentFrame);
+        const maxGap = tr.source === 'manual' ? 100000 : 16;
+        const box = interpolateBox(tr.keyframes, currentFrame, maxGap);
         if (!box) continue;
         const [x1, y1, x2, y2] = [box[0]*canvas.width, box[1]*canvas.height, box[2]*canvas.width, box[3]*canvas.height];
         const color = tr.enabled ? (COLORS[tr.category] || '#22c55e') : '#64748b';
+        const hasExactKf = tr.keyframes.some(k => k.frame === currentFrame);
         ctx.save();
         ctx.strokeStyle = color;
         ctx.lineWidth = (tr.id === selectedTrackId) ? 4 : 2;
@@ -130,7 +229,7 @@
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
         ctx.fillStyle = color;
         ctx.font = '14px sans-serif';
-        ctx.fillText(`#${tr.id} ${tr.category}${tr.enabled ? '' : ' [禁用]'}`, x1 + 2, Math.max(14, y1 - 4));
+        ctx.fillText(`#${tr.id} ${tr.category}${hasExactKf ? ' ◆' : ''}${tr.enabled ? '' : ' [禁用]'}`, x1 + 2, Math.max(14, y1 - 4));
         if (tr.id === selectedTrackId) {
           for (const [cx, cy] of [[x1,y1],[x2,y1],[x2,y2],[x1,y2]]) {
             ctx.fillRect(cx - 5, cy - 5, 10, 10);
@@ -140,12 +239,109 @@
       }
     }
 
+    function updatePlayheads() {
+      const pct = (currentFrame / Math.max(1, totalFrames() - 1)) * 100;
+      document.querySelectorAll('.lane-playhead').forEach(el => { el.style.left = pct + '%'; });
+    }
+
+    function renderTimeline() {
+      const lanes = document.getElementById('lanes');
+      const maxF = Math.max(1, totalFrames() - 1);
+      const pctNow = (currentFrame / maxF) * 100;
+      const items = tracksData?.tracks || [];
+      if (!items.length) {
+        lanes.innerHTML = '<div style="font-size:12px;color:#64748b;padding:8px;">暂无打码轨迹，点击「+ 新建手动轨迹」或在画面拉框添加</div>';
+        return;
+      }
+      lanes.innerHTML = items.map(tr => {
+        const color = tr.enabled ? (COLORS[tr.category] || '#22c55e') : '#64748b';
+        const selCls = tr.id === selectedTrackId ? 'selected' : '';
+        const kfs = tr.keyframes || [];
+        let spanHtml = '';
+        if (kfs.length >= 1) {
+          const left = (kfs[0].frame / maxF) * 100;
+          const right = (kfs[kfs.length - 1].frame / maxF) * 100;
+          spanHtml = `<div class="lane-span" style="left:${left}%;width:${Math.max(0.6, right - left)}%;background:${color};"></div>`;
+        }
+        const kfsHtml = kfs.map(k => {
+          const pos = (k.frame / maxF) * 100;
+          return `<div class="lane-kf" title="Frame ${k.frame}" style="left:${pos}%;background:${color};" onclick="event.stopPropagation(); selectAndJump(${tr.id}, ${k.frame});"></div>`;
+        }).join('');
+        return `
+          <div class="lane ${selCls}" onclick="selectedTrackId=${tr.id}; renderTimeline(); drawOverlay();">
+            <div class="lane-label">
+              <span style="color:${color};">●</span>
+              <span>#${tr.id} ${tr.category} (${tr.source === 'auto' ? '自动' : '手动'}, ${kfs.length}点)</span>
+            </div>
+            <div class="lane-track" onclick="onLaneClick(event, ${tr.id})">
+              ${spanHtml}
+              ${kfsHtml}
+              <div class="lane-playhead" style="left:${pctNow}%;"></div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function onLaneClick(e, trId) {
+      selectedTrackId = trId;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const targetFrame = Math.round(ratio * Math.max(1, totalFrames() - 1));
+      stepFrame(targetFrame, true);
+      renderTimeline();
+    }
+
+    function selectAndJump(trId, frame) {
+      selectedTrackId = trId;
+      stepFrame(frame, true);
+      renderTimeline();
+    }
+
+    function onScrubInput(val) {
+      const f = parseInt(val, 10) || 0;
+      currentFrame = f;
+      video.pause();
+      exactMode = false;
+      video.style.visibility = 'visible';
+      video.currentTime = f / (tracksData?.fps || 30);
+      drawOverlay();
+      updatePlayheads();
+      clearTimeout(scrubTimer);
+      scrubTimer = setTimeout(() => stepFrame(f, true), 180);
+    }
+
+    function onScrubCommit(val) {
+      clearTimeout(scrubTimer);
+      stepFrame(parseInt(val, 10) || 0, true);
+    }
+
+    function jumpKeyframe(dir) {
+      const sel = tracksData?.tracks?.find(t => t.id === selectedTrackId);
+      if (!sel || !sel.keyframes.length) return;
+      const frames = sel.keyframes.map(k => k.frame);
+      const next = dir > 0
+        ? frames.find(f => f > currentFrame)
+        : [...frames].reverse().find(f => f < currentFrame);
+      if (next !== undefined) stepFrame(next, true);
+    }
+
+    function clearNearbyAuto() {
+      const sel = tracksData?.tracks?.find(t => t.id === selectedTrackId);
+      if (!sel) return;
+      const before = sel.keyframes.length;
+      sel.keyframes = sel.keyframes.filter(k => k.frame === currentFrame || Math.abs(k.frame - currentFrame) > 10);
+      renderTimeline();
+      drawOverlay();
+      statusMsg.textContent = `已清理轨迹 #${sel.id} 附近 ${before - sel.keyframes.length} 个关键帧`;
+    }
+
     async function stepFrame(delta, absolute = false) {
       video.pause();
       exactMode = true;
       video.style.visibility = 'hidden';
-      const maxF = Math.max(0, (tracksData?.total_frames || 1) - 1);
+      const maxF = Math.max(0, totalFrames() - 1);
       currentFrame = Math.max(0, Math.min(maxF, absolute ? delta : currentFrame + delta));
+      updatePlayheads();
       statusMsg.textContent = `加载精确帧 #${currentFrame}...`;
       const img = new Image();
       img.onload = () => { exactImg = img; drawOverlay(); statusMsg.textContent = `精确帧 #${currentFrame}`; };
@@ -176,10 +372,9 @@
 
     canvas.addEventListener('mousedown', (e) => {
       const [mx, my] = canvasCoords(e);
-      // Check corner handles of selected track
       const sel = tracksData.tracks.find(t => t.id === selectedTrackId);
       if (sel) {
-        const b = interpolateBox(sel.keyframes, currentFrame);
+        const b = interpolateBox(sel.keyframes, currentFrame, sel.source === 'manual' ? 100000 : 16);
         if (b) {
           const px = [b[0]*canvas.width, b[1]*canvas.height, b[2]*canvas.width, b[3]*canvas.height];
           const corners = [[px[0],px[1],0],[px[2],px[1],1],[px[2],px[3],2],[px[0],px[3],3]];
@@ -191,18 +386,17 @@
           }
         }
       }
-      // Check hit on any track
       for (const tr of [...tracksData.tracks].reverse()) {
-        const b = interpolateBox(tr.keyframes, currentFrame);
+        const b = interpolateBox(tr.keyframes, currentFrame, tr.source === 'manual' ? 100000 : 16);
         if (!b) continue;
         const [x1,y1,x2,y2] = [b[0]*canvas.width, b[1]*canvas.height, b[2]*canvas.width, b[3]*canvas.height];
         if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) {
           selectedTrackId = tr.id;
+          renderTimeline();
           drawOverlay();
           return;
         }
       }
-      // Start drawing new manual track
       dragState = { mode: 'new', sx: mx, sy: my, ex: mx, ey: my };
     });
 
@@ -242,16 +436,27 @@
             Math.max(dragState.sx, dragState.ex) / canvas.width,
             Math.max(dragState.sy, dragState.ey) / canvas.height,
           ];
-          const maxId = tracksData.tracks.reduce((m, t) => Math.max(m, t.id), 0);
-          const newTr = {
-            id: maxId + 1, category: 'plate', source: 'manual',
-            enabled: true, blur_style: 'gaussian', pad_x: 0.20, pad_y: 0.28,
-            keyframes: [{ frame: currentFrame, box: norm }],
-          };
-          tracksData.tracks.push(newTr);
-          selectedTrackId = newTr.id;
+          const sel = tracksData.tracks.find(t => t.id === selectedTrackId);
+          if (drawMode === 'add_kf' && sel) {
+            upsertKeyframe(sel, currentFrame, norm);
+            if (sel.source === 'auto') sel.source = 'manual';
+            statusMsg.textContent = `已往轨迹 #${sel.id} 添加第 ${currentFrame} 帧关键帧`;
+          } else {
+            const maxId = tracksData.tracks.reduce((m, t) => Math.max(m, t.id), 0);
+            const newTr = {
+              id: maxId + 1, category: 'plate', source: 'manual',
+              enabled: true, blur_style: 'gaussian', pad_x: 0.20, pad_y: 0.28,
+              keyframes: [{ frame: currentFrame, box: norm }],
+            };
+            tracksData.tracks.push(newTr);
+            selectedTrackId = newTr.id;
+            statusMsg.textContent = `已新建手动轨迹 #${newTr.id}`;
+          }
+          renderTimeline();
         }
         drawOverlay();
+      } else if (dragState.mode === 'corner') {
+        renderTimeline();
       }
       dragState = null;
     });
@@ -260,12 +465,14 @@
       const tr = tracksData?.tracks?.find(t => t.id === selectedTrackId);
       if (!tr) return;
       tr.enabled = !tr.enabled;
+      renderTimeline();
       drawOverlay();
     }
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowLeft') { e.preventDefault(); stepFrame(-1); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); stepFrame(1); }
+      if (e.target.tagName === 'INPUT') return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepFrame(e.shiftKey ? -10 : -1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); stepFrame(e.shiftKey ? 10 : 1); }
       else if (e.key === 'Delete') { e.preventDefault(); toggleSelectedEnabled(); }
       else if (e.key === ' ') { e.preventDefault(); togglePlay(); }
     });

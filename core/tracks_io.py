@@ -64,6 +64,11 @@ def migrate_to_v2(data: dict[str, Any]) -> dict[str, Any]:
                     norm["keyframes"][kf_idx]["box"] = _clamp_box(norm_box)
         tracks.append(norm)
 
+    raw_vehicles = data.get("vehicle_tracks", [])
+    vehicle_tracks = [
+        _normalize_track(vt, default_id=idx) for idx, vt in enumerate(raw_vehicles, start=1)
+    ]
+
     return {
         "version": SCHEMA_VERSION,
         "video_file": str(data.get("video_file", "")),
@@ -75,6 +80,7 @@ def migrate_to_v2(data: dict[str, Any]) -> dict[str, Any]:
         "needs_review": bool(data.get("needs_review", False)),
         "review_reasons": list(data.get("review_reasons", [])),
         "tracks": tracks,
+        "vehicle_tracks": vehicle_tracks,
     }
 
 

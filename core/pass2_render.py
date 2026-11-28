@@ -119,7 +119,10 @@ def run_pass2(
             frame = np.frombuffer(raw, dtype=np.uint8).reshape((info.height, info.width, 3)).copy()
             frame_boxes: list[tuple[int, int, int, int, str]] = []
             for tr in active_tracks:
-                norm_box = interpolate_box_at_frame(tr["keyframes"], frame_idx)
+                if tr.get("source") == "auto":
+                    norm_box = interpolate_box_at_frame(tr["keyframes"], frame_idx)
+                else:
+                    norm_box = interpolate_box_at_frame(tr["keyframes"], frame_idx, max_gap=None)
                 if norm_box is None:
                     continue
                 bx1, by1, bx2, by2 = _expand_norm_box(
