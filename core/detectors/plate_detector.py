@@ -73,7 +73,7 @@ def fuse_or_nms_boxes(
     iou_thres: float,
     containment_thres: float = 0.70,
 ) -> list[tuple[list[float], float, int]]:
-    """Fuse contained overlapping boxes (union) so half-plates do not suppress full plates."""
+    """Combine WBF (confidence-weighted average) for overlapping boxes with half-plate fusion."""
     if len(boxes) == 0:
         return []
     order = scores.argsort()[::-1].tolist()
@@ -85,6 +85,8 @@ def fuse_or_nms_boxes(
             continue
         used[i] = True
         cur = boxes[i].astype(np.float64).copy()
+        w_sum = float(scores[i])
+        acc = cur * w_sum
         best_score = float(scores[i])
 
         for j in order:
@@ -101,28 +103,34 @@ def fuse_or_nms_boxes(
             area_cur = max(1e-6, (cur[2] - cur[0]) * (cur[3] - cur[1]))
             area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
             iou = inter / (area_cur + area_b - inter)
-            containment = inter / min(area_cur, area_b)
+            cur_in_b = inter / area_cur
+            b_in_cur = inter / area_b
 
-            if iou >= iou_thres or containment >= containment_thres:
+            if (
+                cur_in_b >= containment_thres
+                and area_b > area_cur * 1.30
+                and (b[2] - b[0]) >= config.MIN_PLATE_WIDTH
+                and (b[3] - b[1]) >= config.MIN_PLATE_HEIGHT
+            ):
                 used[j] = True
-                # Only expand cur into union when B is a valid larger box containing cur
-                # (prevents tiny noisy slivers from inflating/jittering a full-plate box)
-                bw_b = b[2] - b[0]
-                bh_b = b[3] - b[1]
-                cur_in_b = inter / area_cur
-                if (
-                    cur_in_b >= containment_thres
-                    and area_b > area_cur * 1.15
-                    and bw_b >= config.MIN_PLATE_WIDTH
-                    and bh_b >= config.MIN_PLATE_HEIGHT
-                ):
-                    union = np.array(
-                        [min(cur[0], b[0]), min(cur[1], b[1]), max(cur[2], b[2]), max(cur[3], b[3])]
-                    )
-                    uw = max(1.0, union[2] - union[0])
-                    uh = max(1.0, union[3] - union[1])
-                    if config.MIN_PLATE_ASPECT <= (uw / uh) <= config.MAX_PLATE_ASPECT:
-                        cur = union
+                union = np.array(
+                    [min(cur[0], b[0]), min(cur[1], b[1]), max(cur[2], b[2]), max(cur[3], b[3])]
+                )
+                uw = max(1.0, union[2] - union[0])
+                uh = max(1.0, union[3] - union[1])
+                if config.MIN_PLATE_ASPECT <= (uw / uh) <= config.MAX_PLATE_ASPECT:
+                    cur = union
+                    acc = cur * w_sum
+            elif iou >= iou_thres:
+                used[j] = True
+                # Weighted Boxes Fusion: average coordinates weighted by confidence
+                w = float(scores[j])
+                acc += b * w
+                w_sum += w
+                cur = acc / w_sum
+            elif b_in_cur >= containment_thres:
+                # Suppress smaller sliver without distorting cur
+                used[j] = True
 
         results.append((cur.tolist(), best_score, i))
     return results

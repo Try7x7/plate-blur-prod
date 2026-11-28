@@ -149,6 +149,24 @@ def test_canonical_relative_size_prevents_half_plate_collapse() -> None:
     assert (box15[2] - box15[0]) * 1000.0 >= 50.0
 
 
+def test_edge_clipped_vehicle_stops_tail_extension() -> None:
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    for f in range(25):
+        # Vehicle moves right and gets clipped at right edge (x2=1000) starting at frame 15
+        vx1 = 700.0 + f * 15.0
+        vx2 = min(1000.0, vx1 + 180.0)
+        vbox = [vx1, 400.0, vx2, 560.0]
+        dets = []
+        if 4 <= f <= 12:
+            dets.append(Detection("plate", [vx1 + 60.0, 500.0, vx1 + 120.0, 520.0], 0.8))
+        tracker.update(f, dets, vehicles=[vbox])
+
+    tracks, _, _ = tracker.finalize(total_frames=25)
+    assert len(tracks) == 1
+    # Tail extension must stop before the edge-clipped frames (f >= 15)
+    assert tracks[0]["keyframes"][-1]["frame"] < 15
+
+
 def test_vehicle_tracks_deduplicated_for_overlapping_car_and_truck() -> None:
     tracker = MultiTargetTracker(width=1000, height=1000)
     for f in range(30):

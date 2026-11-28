@@ -173,13 +173,14 @@ def smooth_dense_track(
     dense: dict[int, list[float]],
     width: int,
     height: int,
+    center_win: int = 5,
+    size_win: int = 15,
 ) -> dict[int, list[float]]:
-    """Apply zero-phase centered triangular smoothing to reduce frame-to-frame box jitter."""
+    """Split-window zero-phase smoothing: short window for center, longer median+tri for size."""
     frames = sorted(dense)
     if len(frames) < 3:
         return dense
 
-    # Split into contiguous frame segments so smoothing never bleeds across gaps
     segments: list[list[int]] = [[frames[0]]]
     for f in frames[1:]:
         if f == segments[-1][-1] + 1:
@@ -187,7 +188,26 @@ def smooth_dense_track(
         else:
             segments.append([f])
 
-    weights = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float32)
+    def _tri_smooth(x: np.ndarray, win: int) -> np.ndarray:
+        r = win // 2
+        w = np.concatenate([np.arange(1, r + 2), np.arange(r, 0, -1)]).astype(np.float32)
+        out = np.empty_like(x)
+        n = len(x)
+        for i in range(n):
+            lo, hi = max(0, i - r), min(n, i + r + 1)
+            ws = w[r - (i - lo) : r + (hi - i)]
+            out[i] = float(np.dot(x[lo:hi], ws) / np.sum(ws))
+        return out
+
+    def _med_smooth(x: np.ndarray, win: int) -> np.ndarray:
+        r = win // 2
+        out = np.empty_like(x)
+        n = len(x)
+        for i in range(n):
+            lo, hi = max(0, i - r), min(n, i + r + 1)
+            out[i] = float(np.median(x[lo:hi]))
+        return out
+
     smoothed: dict[int, list[float]] = {}
     for seg in segments:
         if len(seg) < 3:
@@ -199,18 +219,25 @@ def smooth_dense_track(
         cy = (arr[:, 1] + arr[:, 3]) * 0.5
         bw = arr[:, 2] - arr[:, 0]
         bh = arr[:, 3] - arr[:, 1]
-        n = len(seg)
+
+        scx = _tri_smooth(cx, center_win)
+        scy = _tri_smooth(cy, center_win)
+        eff_sz_win = min(size_win, len(seg) if len(seg) % 2 == 1 else len(seg) - 1)
+        if eff_sz_win >= 5:
+            sbw = _tri_smooth(_med_smooth(bw, eff_sz_win), eff_sz_win)
+            sbh = _tri_smooth(_med_smooth(bh, eff_sz_win), eff_sz_win)
+        else:
+            sbw = _tri_smooth(bw, center_win)
+            sbh = _tri_smooth(bh, center_win)
+
         for i, f in enumerate(seg):
-            lo = max(0, i - 2)
-            hi = min(n, i + 3)
-            w_slice = weights[2 - (i - lo) : 2 + (hi - i)]
-            w_norm = w_slice / np.sum(w_slice)
-            scx = float(np.dot(cx[lo:hi], w_norm))
-            scy = float(np.dot(cy[lo:hi], w_norm))
-            sbw = float(np.dot(bw[lo:hi], w_norm))
-            sbh = float(np.dot(bh[lo:hi], w_norm))
             smoothed[f] = _clamp_pixel_box(
-                [scx - sbw * 0.5, scy - sbh * 0.5, scx + sbw * 0.5, scy + sbh * 0.5],
+                [
+                    float(scx[i] - sbw[i] * 0.5),
+                    float(scy[i] - sbh[i] * 0.5),
+                    float(scx[i] + sbw[i] * 0.5),
+                    float(scy[i] + sbh[i] * 0.5),
+                ],
                 width,
                 height,
             )
@@ -529,24 +556,33 @@ class MultiTargetTracker:
                 return None
             return clamped
 
-        # Canonical relative size protection (Item 3): prevent half-plate detections from shrinking
-        if len(rel_obs) >= 3:
-            rws = [r[2] - r[0] for r in rel_obs.values()]
-            rhs = [r[3] - r[1] for r in rel_obs.values()]
-            canon_rw = float(np.percentile(rws, 75))
-            canon_rh = float(np.percentile(rhs, 75))
-            # Reference center from frames that are close to canonical full-plate width
-            full_rels = [r for r in rel_obs.values() if (r[2] - r[0]) >= 0.75 * canon_rw]
+        def _is_edge_clipped(vbox: list[float], margin: float = 4.0) -> bool:
+            return (
+                vbox[0] <= margin
+                or vbox[1] <= margin
+                or vbox[2] >= self.width - margin
+                or vbox[3] >= self.height - margin
+            )
+
+        # Canonical relative size protection (90th percentile on non-edge-clipped frames)
+        interior_rels = {
+            f: r for f, r in rel_obs.items() if f in vframes and not _is_edge_clipped(vframes[f])
+        }
+        if len(interior_rels) >= 3:
+            rws = [r[2] - r[0] for r in interior_rels.values()]
+            rhs = [r[3] - r[1] for r in interior_rels.values()]
+            canon_rw = float(np.percentile(rws, 90))
+            canon_rh = float(np.percentile(rhs, 90))
+            full_rels = [r for r in interior_rels.values() if (r[2] - r[0]) >= 0.75 * canon_rw]
             ref_rcx = float(np.median([(r[0] + r[2]) * 0.5 for r in full_rels]))
             ref_rcy = float(np.median([(r[1] + r[3]) * 0.5 for r in full_rels]))
 
-            for f, r in list(rel_obs.items()):
+            for f, r in list(interior_rels.items()):
                 rw = r[2] - r[0]
                 rh = r[3] - r[1]
                 if rw < 0.70 * canon_rw or rh < 0.70 * canon_rh:
                     rcx = (r[0] + r[2]) * 0.5
                     rcy = (r[1] + r[3]) * 0.5
-                    # Pull shrunk half-plate center toward canonical full-plate center
                     new_rcx = 0.35 * rcx + 0.65 * ref_rcx if rw < 0.70 * canon_rw else rcx
                     new_rcy = 0.50 * rcy + 0.50 * ref_rcy if rh < 0.70 * canon_rh else rcy
                     new_rw = max(rw, 0.90 * canon_rw)
@@ -560,7 +596,7 @@ class MultiTargetTracker:
 
         dense: dict[int, list[float]] = {}
         for f in frames:
-            if f in rel_obs and f in vframes:
+            if f in rel_obs and f in vframes and not _is_edge_clipped(vframes[f]):
                 proj = _project(rel_obs[f], vframes[f])
                 dense[f] = proj if proj is not None else list(observations[f])
             else:
@@ -570,12 +606,18 @@ class MultiTargetTracker:
             gap = f1 - f0
             if gap <= 1:
                 continue
-            if gap <= config.VEHICLE_ANCHOR_MAX_GAP and f0 in rel_obs and f1 in rel_obs:
+            if (
+                gap <= config.VEHICLE_ANCHOR_MAX_GAP
+                and f0 in rel_obs
+                and f1 in rel_obs
+                and not _is_edge_clipped(vframes[f0])
+                and not _is_edge_clipped(vframes[f1])
+            ):
                 r0 = np.array(rel_obs[f0], dtype=np.float32)
                 r1 = np.array(rel_obs[f1], dtype=np.float32)
                 for f in range(f0 + 1, f1):
                     vbox = vframes.get(f)
-                    if vbox is None:
+                    if vbox is None or _is_edge_clipped(vbox):
                         continue
                     alpha = (f - f0) / gap
                     r_interp = ((1.0 - alpha) * r0 + alpha * r1).tolist()
@@ -597,38 +639,30 @@ class MultiTargetTracker:
             ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
             return ratio <= max_ratio
 
-        def _aspect_similar(
-            v_ref: list[float], v_cur: list[float], max_ratio: float = 1.45
-        ) -> bool:
-            ar_ref = max(1.0, v_ref[2] - v_ref[0]) / max(1.0, v_ref[3] - v_ref[1])
-            ar_cur = max(1.0, v_cur[2] - v_cur[0]) / max(1.0, v_cur[3] - v_cur[1])
-            ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
-            return ratio <= max_ratio
-
         max_ext = config.VEHICLE_ANCHOR_EXTEND_FRAMES
         limit = total_frames if max_ext <= 0 else max_ext
 
         first_f = frames[0]
-        if first_f in rel_obs and first_f in vframes:
+        if first_f in rel_obs and first_f in vframes and not _is_edge_clipped(vframes[first_f]):
             v_ref = vframes[first_f]
             for step in range(1, limit + 1):
                 f = first_f - step
                 if f < 0 or f not in vframes:
                     break
-                if not _aspect_similar(v_ref, vframes[f]):
+                if _is_edge_clipped(vframes[f]) or not _aspect_similar(v_ref, vframes[f]):
                     break
                 proj = _project(rel_obs[first_f], vframes[f])
                 if proj is not None:
                     dense[f] = proj
 
         last_f = frames[-1]
-        if last_f in rel_obs and last_f in vframes:
+        if last_f in rel_obs and last_f in vframes and not _is_edge_clipped(vframes[last_f]):
             v_ref = vframes[last_f]
             for step in range(1, limit + 1):
                 f = last_f + step
                 if (total_frames > 0 and f >= total_frames) or f not in vframes:
                     break
-                if not _aspect_similar(v_ref, vframes[f]):
+                if _is_edge_clipped(vframes[f]) or not _aspect_similar(v_ref, vframes[f]):
                     break
                 proj = _project(rel_obs[last_f], vframes[f])
                 if proj is not None:
