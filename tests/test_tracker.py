@@ -18,6 +18,7 @@ def test_quality_filter_rejects_tiny_and_blurry() -> None:
 
     dets = [
         Detection("plate", [10.0, 10.0, 20.0, 14.0], 0.9),  # too small (10x4)
+        Detection("plate", [50.0, 50.0, 80.0, 110.0], 0.9),  # vertical strip (W/H=0.5)
         Detection("plate", [200.0, 50.0, 260.0, 80.0], 0.9),  # flat black -> blurry
         Detection("plate", [50.0, 50.0, 150.0, 90.0], 0.9),  # sharp & large enough
     ]
@@ -92,3 +93,18 @@ def test_vehicle_anchored_bridges_long_plate_gap_with_nonlinear_motion() -> None
     expected_vy = 300.0 + 30.0 * np.sin(25 / 8.0)
     assert abs(box25[0] * 1000.0 - (expected_vx + 70.0)) < 5.0
     assert abs(box25[1] * 1000.0 - (expected_vy + 100.0)) < 5.0
+
+
+def test_dedupe_overlapping_duplicate_track() -> None:
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    # Long track across 0..59 and overlapping shorter duplicate track across 15..45
+    for f in range(60):
+        dets = [Detection("plate", [400.0, 500.0, 460.0, 520.0], 0.85)]
+        if 15 <= f <= 45:
+            dets.append(Detection("plate", [410.0, 500.0, 470.0, 520.0], 0.50))
+        tracker.update(f, dets)
+
+    tracks, _, _ = tracker.finalize(total_frames=60)
+    assert len(tracks) == 1
+    assert tracks[0]["keyframes"][0]["frame"] == 0
+    assert tracks[0]["keyframes"][-1]["frame"] == 59

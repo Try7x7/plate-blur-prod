@@ -191,7 +191,7 @@ class PlateDetector(BaseDetector):
                 crop_area = float((cx2 - cx1) * (cy2 - cy1))
                 for conf, box in self._run_plate(crop):
                     box_area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
-                    if box_area > crop_area * config.VEHICLE_CROP_MAX_PLATE_AREA_RATIO:
+                    if box_area > crop_area * config.VEHICLE_MAX_PLATE_AREA_RATIO:
                         continue
                     candidates.append(
                         (conf, [box[0] + cx1, box[1] + cy1, box[2] + cx1, box[3] + cy1])
@@ -212,7 +212,37 @@ class PlateDetector(BaseDetector):
         boxes_arr = np.array([b for _, b in candidates], dtype=np.float32)
         scores_arr = np.array([c for c, _ in candidates], dtype=np.float32)
         keep = nms_boxes(boxes_arr, scores_arr, self.plate_iou)
-        return [
-            Detection(category=self.category, box=boxes_arr[i].tolist(), conf=float(scores_arr[i]))
-            for i in keep
-        ]
+
+        # Filter detections against detected vehicles (reject oversized or roof false positives)
+        vehicles = context.get("vehicles") or []
+        results: list[Detection] = []
+        for i in keep:
+            bx = boxes_arr[i].tolist()
+            if vehicles and self._is_invalid_in_vehicle(bx, vehicles):
+                continue
+            results.append(Detection(category=self.category, box=bx, conf=float(scores_arr[i])))
+        return results
+
+    @staticmethod
+    def _is_invalid_in_vehicle(box: list[float], vehicles: list[list[float]]) -> bool:
+        """Reject plate boxes that cover >20% of their containing vehicle or sit on the roof."""
+        pcx = (box[0] + box[2]) * 0.5
+        pcy = (box[1] + box[3]) * 0.5
+        p_area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+        best_v: list[float] | None = None
+        best_area = float("inf")
+        for v in vehicles:
+            if v[0] <= pcx <= v[2] and v[1] <= pcy <= v[3]:
+                va = max(1.0, (v[2] - v[0]) * (v[3] - v[1]))
+                if va < best_area:
+                    best_area = va
+                    best_v = v
+
+        if best_v is None:
+            return False
+        if p_area / best_area > config.VEHICLE_MAX_PLATE_AREA_RATIO:
+            return True
+        vh = max(1.0, best_v[3] - best_v[1])
+        rel_y = (pcy - best_v[1]) / vh
+        return rel_y < config.VEHICLE_MIN_PLATE_REL_Y

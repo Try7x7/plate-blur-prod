@@ -553,6 +553,8 @@ class MultiTargetTracker:
                     }
                 )
 
+        tracks_out = self._dedupe_overlapping_tracks(tracks_out)
+
         # Check for persistent large vehicles with no overlapping plate track
         frame_area = float(max(1, self.width * self.height))
         for vt in self._vehicle_tracks:
@@ -590,6 +592,58 @@ class MultiTargetTracker:
 
         needs_review = len(review_reasons) > 0
         return tracks_out, needs_review, review_reasons
+
+    @staticmethod
+    def _box_iou_norm(a: list[float], b: list[float]) -> float:
+        xx1, yy1 = max(a[0], b[0]), max(a[1], b[1])
+        xx2, yy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+        aa = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        ab = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        union = aa + ab - inter
+        return inter / union if union > 0 else 0.0
+
+    def _dedupe_overlapping_tracks(
+        self, tracks: list[dict[str, Any]], min_overlap_ratio: float = 0.60, min_iou: float = 0.25
+    ) -> list[dict[str, Any]]:
+        """Suppress shorter duplicate tracks that overlap a longer track of the same category."""
+        if len(tracks) <= 1:
+            return tracks
+
+        def _span(tr: dict[str, Any]) -> int:
+            kfs = tr["keyframes"]
+            return (kfs[-1]["frame"] - kfs[0]["frame"] + 1) if kfs else 0
+
+        ordered = sorted(tracks, key=_span, reverse=True)
+        kept: list[dict[str, Any]] = []
+        for cand in ordered:
+            c_kfs = cand["keyframes"]
+            c_f0, c_f1 = c_kfs[0]["frame"], c_kfs[-1]["frame"]
+            c_len = max(1, c_f1 - c_f0 + 1)
+            is_dup = False
+            for base in kept:
+                if base["category"] != cand["category"]:
+                    continue
+                b_kfs = base["keyframes"]
+                o0 = max(c_f0, b_kfs[0]["frame"])
+                o1 = min(c_f1, b_kfs[-1]["frame"])
+                if o1 < o0:
+                    continue
+                if (o1 - o0 + 1) / c_len < min_overlap_ratio:
+                    continue
+                step = max(1, (o1 - o0) // 20)
+                ious = []
+                for f in range(o0, o1 + 1, step):
+                    ba = interpolate_box_at_frame(b_kfs, f)
+                    ca = interpolate_box_at_frame(c_kfs, f)
+                    if ba is not None and ca is not None:
+                        ious.append(self._box_iou_norm(ba, ca))
+                if ious and float(np.mean(ious)) >= min_iou:
+                    is_dup = True
+                    break
+            if not is_dup:
+                kept.append(cand)
+        return kept
 
     def get_vehicle_tracks(self, total_frames: int) -> list[dict[str, Any]]:
         """Export tracked vehicles as normalized keyframe tracks for editor debugging."""
