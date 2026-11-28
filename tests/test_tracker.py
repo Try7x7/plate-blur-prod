@@ -61,3 +61,34 @@ def test_tracker_drops_short_low_conf_and_flags_vehicle_without_plate() -> None:
     assert tracks == []
     assert needs_review is True
     assert len(reasons) >= 1
+
+
+def test_vehicle_anchored_bridges_long_plate_gap_with_nonlinear_motion() -> None:
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    # Vehicle moves nonlinearly (accelerating + curving) across 50 frames
+    for f in range(50):
+        vx = 100.0 + f * 4.0 + 0.1 * (f**2)
+        vy = 300.0 + 30.0 * np.sin(f / 8.0)
+        vbox = [vx, vy, vx + 200.0, vy + 150.0]
+        # Plate is detected only on frames 5..9 and 40..44 (30-frame gap > TRACK_MAX_GAP=15!)
+        dets = []
+        if 5 <= f <= 9 or 40 <= f <= 44:
+            pbox = [vx + 70.0, vy + 100.0, vx + 130.0, vy + 120.0]
+            dets.append(Detection("plate", pbox, 0.8))
+        tracker.update(f, dets, vehicles=[vbox])
+
+    tracks, needs_review, _ = tracker.finalize(total_frames=50)
+    # Two fragmented segments must merge into 1 continuous vehicle-anchored track
+    assert len(tracks) == 1
+    assert needs_review is False
+    kfs = tracks[0]["keyframes"]
+    # Head/tail extended along vehicle box
+    assert kfs[0]["frame"] == 0
+    assert kfs[-1]["frame"] == 49
+    # Mid-gap frame 25 should follow the vehicle's sinusoidal vy closely!
+    box25 = interpolate_box_at_frame(kfs, 25)
+    assert box25 is not None
+    expected_vx = 100.0 + 25 * 4.0 + 0.1 * (25**2)
+    expected_vy = 300.0 + 30.0 * np.sin(25 / 8.0)
+    assert abs(box25[0] * 1000.0 - (expected_vx + 70.0)) < 5.0
+    assert abs(box25[1] * 1000.0 - (expected_vy + 100.0)) < 5.0

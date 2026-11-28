@@ -295,10 +295,14 @@ class MultiTargetTracker:
                 tr.add(frame_idx, low[di].box, low[di].conf)
                 pool.append(tr)
 
-        # Track vehicles for needs_review diagnostics
+        # Track vehicles for needs_review diagnostics and vehicle-anchored plate bridging
         if vehicles:
             v_dets = [Detection(category="vehicle", box=v, conf=1.0) for v in vehicles]
-            v_active = [t for t in self._vehicle_tracks if frame_idx - t.last_frame <= 5]
+            v_active = [
+                t
+                for t in self._vehicle_tracks
+                if frame_idx - t.last_frame <= config.VEHICLE_TRACK_MAX_GAP
+            ]
             matched_v, _, unm_v = _associate(v_active, v_dets, frame_idx, iou_thres=0.3)
             for ti, di in matched_v:
                 v_active[ti].add(frame_idx, v_dets[di].box, 1.0)
@@ -307,21 +311,215 @@ class MultiTargetTracker:
                 vt.add(frame_idx, v_dets[di].box, 1.0)
                 self._vehicle_tracks.append(vt)
 
+    def _build_dense_vehicles(self, total_frames: int) -> dict[int, dict[int, list[float]]]:
+        dense_map: dict[int, dict[int, list[float]]] = {}
+        for vt in self._vehicle_tracks:
+            if len(vt.observations) < 2:
+                continue
+            dense_map[vt.track_id] = fill_and_extrapolate(
+                vt.observations,
+                self.width,
+                self.height,
+                total_frames,
+                max_gap=config.VEHICLE_TRACK_MAX_GAP,
+                extrapolate_frames=0,
+            )
+        return dense_map
+
+    def _find_parent_vehicle(
+        self,
+        tr: _ActiveTrack,
+        dense_vehicles: dict[int, dict[int, list[float]]],
+    ) -> tuple[int | None, tuple[float, float]]:
+        """Find dominant vehicle_id containing this plate track and its mean relative center."""
+        votes: dict[int, list[tuple[float, float]]] = {}
+        for f_idx, pbox in tr.observations.items():
+            pcx = (pbox[0] + pbox[2]) * 0.5
+            pcy = (pbox[1] + pbox[3]) * 0.5
+            best_vid: int | None = None
+            best_area = float("inf")
+            best_rel = (0.5, 0.5)
+            for vid, vframes in dense_vehicles.items():
+                vbox = vframes.get(f_idx)
+                if vbox is None:
+                    continue
+                if vbox[0] <= pcx <= vbox[2] and vbox[1] <= pcy <= vbox[3]:
+                    vw = max(1.0, vbox[2] - vbox[0])
+                    vh = max(1.0, vbox[3] - vbox[1])
+                    area = vw * vh
+                    if area < best_area:
+                        best_area = area
+                        best_vid = vid
+                        best_rel = ((pcx - vbox[0]) / vw, (pcy - vbox[1]) / vh)
+            if best_vid is not None:
+                votes.setdefault(best_vid, []).append(best_rel)
+
+        if not votes:
+            return None, (0.5, 0.5)
+        best_vid, rels = max(votes.items(), key=lambda kv: len(kv[1]))
+        if len(rels) < max(1, int(len(tr.observations) * 0.5)):
+            return None, (0.5, 0.5)
+        mean_rx = float(np.mean([r[0] for r in rels]))
+        mean_ry = float(np.mean([r[1] for r in rels]))
+        return best_vid, (mean_rx, mean_ry)
+
+    def _merge_vehicle_plate_tracks(
+        self,
+        plate_tracks: list[_ActiveTrack],
+        dense_vehicles: dict[int, dict[int, list[float]]],
+    ) -> list[tuple[_ActiveTrack, int | None]]:
+        """Merge fragmented plate tracks anchored to the same vehicle & relative region."""
+        anchored: dict[int, list[tuple[_ActiveTrack, tuple[float, float]]]] = {}
+        unanchored: list[tuple[_ActiveTrack, int | None]] = []
+
+        for tr in plate_tracks:
+            vid, mean_rel = self._find_parent_vehicle(tr, dense_vehicles)
+            if vid is None:
+                unanchored.append((tr, None))
+            else:
+                anchored.setdefault(vid, []).append((tr, mean_rel))
+
+        merged_out: list[tuple[_ActiveTrack, int | None]] = list(unanchored)
+        for vid, items in anchored.items():
+            items.sort(key=lambda item: min(item[0].observations))
+            clusters: list[tuple[_ActiveTrack, tuple[float, float]]] = []
+            for tr, rel in items:
+                merged = False
+                tr_start = min(tr.observations)
+                for idx, (base_tr, base_rel) in enumerate(clusters):
+                    base_end = max(base_tr.observations)
+                    gap = tr_start - base_end
+                    if (
+                        -3 <= gap <= config.VEHICLE_ANCHOR_MAX_GAP
+                        and abs(rel[0] - base_rel[0]) <= 0.35
+                        and abs(rel[1] - base_rel[1]) <= 0.35
+                    ):
+                        base_tr.observations.update(tr.observations)
+                        base_tr.confs.extend(tr.confs)
+                        base_tr.last_frame = max(base_tr.last_frame, tr.last_frame)
+                        clusters[idx] = (
+                            base_tr,
+                            ((base_rel[0] + rel[0]) * 0.5, (base_rel[1] + rel[1]) * 0.5),
+                        )
+                        merged = True
+                        break
+                if not merged:
+                    clusters.append((tr, rel))
+            for tr, _ in clusters:
+                merged_out.append((tr, vid))
+        return merged_out
+
+    def _fill_vehicle_anchored(
+        self,
+        observations: dict[int, list[float]],
+        vframes: dict[int, list[float]],
+        total_frames: int,
+    ) -> dict[int, list[float]]:
+        """Fill plate gaps & head/tail by projecting relative coords onto the parent vehicle."""
+        frames = sorted(observations)
+        if not frames:
+            return {}
+
+        rel_obs: dict[int, list[float]] = {}
+        for f in frames:
+            vbox = vframes.get(f)
+            if vbox is None:
+                continue
+            vw = max(1.0, vbox[2] - vbox[0])
+            vh = max(1.0, vbox[3] - vbox[1])
+            p = observations[f]
+            rel_obs[f] = [
+                (p[0] - vbox[0]) / vw,
+                (p[1] - vbox[1]) / vh,
+                (p[2] - vbox[0]) / vw,
+                (p[3] - vbox[1]) / vh,
+            ]
+
+        def _project(rel: list[float], vbox: list[float]) -> list[float] | None:
+            vw = max(1.0, vbox[2] - vbox[0])
+            vh = max(1.0, vbox[3] - vbox[1])
+            box = [
+                vbox[0] + rel[0] * vw,
+                vbox[1] + rel[1] * vh,
+                vbox[0] + rel[2] * vw,
+                vbox[1] + rel[3] * vh,
+            ]
+            clamped = _clamp_pixel_box(box, self.width, self.height)
+            if (clamped[2] - clamped[0]) < 6.0 or (clamped[3] - clamped[1]) < 4.0:
+                return None
+            return clamped
+
+        dense: dict[int, list[float]] = {f: list(observations[f]) for f in frames}
+
+        for f0, f1 in zip(frames, frames[1:], strict=False):
+            gap = f1 - f0
+            if gap <= 1:
+                continue
+            if gap <= config.VEHICLE_ANCHOR_MAX_GAP and f0 in rel_obs and f1 in rel_obs:
+                r0 = np.array(rel_obs[f0], dtype=np.float32)
+                r1 = np.array(rel_obs[f1], dtype=np.float32)
+                for f in range(f0 + 1, f1):
+                    vbox = vframes.get(f)
+                    if vbox is None:
+                        continue
+                    alpha = (f - f0) / gap
+                    r_interp = ((1.0 - alpha) * r0 + alpha * r1).tolist()
+                    proj = _project(r_interp, vbox)
+                    if proj is not None:
+                        dense[f] = proj
+            elif gap <= config.TRACK_MAX_GAP:
+                b0 = np.array(observations[f0], dtype=np.float32)
+                b1 = np.array(observations[f1], dtype=np.float32)
+                for f in range(f0 + 1, f1):
+                    alpha = (f - f0) / gap
+                    dense[f] = ((1.0 - alpha) * b0 + alpha * b1).tolist()
+
+        first_f = frames[0]
+        if first_f in rel_obs:
+            for step in range(1, config.VEHICLE_ANCHOR_EXTEND_FRAMES + 1):
+                f = first_f - step
+                if f < 0 or f not in vframes:
+                    break
+                proj = _project(rel_obs[first_f], vframes[f])
+                if proj is not None:
+                    dense[f] = proj
+
+        last_f = frames[-1]
+        if last_f in rel_obs:
+            for step in range(1, config.VEHICLE_ANCHOR_EXTEND_FRAMES + 1):
+                f = last_f + step
+                if (total_frames > 0 and f >= total_frames) or f not in vframes:
+                    break
+                proj = _project(rel_obs[last_f], vframes[f])
+                if proj is not None:
+                    dense[f] = proj
+
+        return dense
+
     def finalize(self, total_frames: int) -> tuple[list[dict[str, Any]], bool, list[str]]:
         """Filter short/low-conf tracks, interpolate/extrapolate, simplify, and flag review."""
         tracks_out: list[dict[str, Any]] = []
         review_reasons: list[str] = []
         kept_plate_tracks: list[_ActiveTrack] = []
+        dense_vehicles = self._build_dense_vehicles(total_frames)
 
         for cat, pool in self._tracks_by_cat.items():
-            for tr in pool:
-                max_conf = max(tr.confs) if tr.confs else 0.0
-                if (
+            filtered_pool = [
+                tr
+                for tr in pool
+                if not (
                     len(tr.observations) <= config.TRACK_MIN_HITS_IF_LOW_CONF
-                    and max_conf < config.TRACK_HIGH_CONF
-                ):
-                    continue
+                    and (max(tr.confs) if tr.confs else 0.0) < config.TRACK_HIGH_CONF
+                )
+            ]
 
+            if cat == "plate":
+                anchored_items = self._merge_vehicle_plate_tracks(filtered_pool, dense_vehicles)
+            else:
+                anchored_items = [(tr, None) for tr in filtered_pool]
+
+            for tr, parent_vid in anchored_items:
+                max_conf = max(tr.confs) if tr.confs else 0.0
                 if cat == "plate":
                     kept_plate_tracks.append(tr)
                     if max_conf < 0.30 and len(tr.observations) <= 4:
@@ -330,7 +528,14 @@ class MultiTargetTracker:
                             f"(frames={len(tr.observations)}, max_conf={max_conf:.2f})"
                         )
 
-                dense = fill_and_extrapolate(tr.observations, self.width, self.height, total_frames)
+                if parent_vid is not None and parent_vid in dense_vehicles:
+                    dense = self._fill_vehicle_anchored(
+                        tr.observations, dense_vehicles[parent_vid], total_frames
+                    )
+                else:
+                    dense = fill_and_extrapolate(
+                        tr.observations, self.width, self.height, total_frames
+                    )
                 keyframes = simplify_to_keyframes(dense, self.width, self.height)
                 if not keyframes:
                     continue

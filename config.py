@@ -47,6 +47,11 @@ TRACK_MAX_GAP = 15
 TRACK_EXTRAPOLATE_FRAMES = 4
 KEYFRAME_STRIDE = 5
 
+# Vehicle-anchored plate tracking (bridges long plate flickers on stable vehicles)
+VEHICLE_TRACK_MAX_GAP = 10
+VEHICLE_ANCHOR_MAX_GAP = 60
+VEHICLE_ANCHOR_EXTEND_FRAMES = 12
+
 # Quality review heuristics
 REVIEW_MIN_VEHICLE_FRAMES = 15
 REVIEW_MIN_VEHICLE_AREA_RATIO = 0.02
