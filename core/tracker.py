@@ -9,7 +9,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 import config
-from core.cmc import warp_box
+from core.cmc import warp_box, warp_velocity
 from core.detectors.base import Detection
 from core.smoothing import reject_relative_outliers, smooth_dense_track
 
@@ -49,14 +49,20 @@ class _ActiveTrack:
     last_frame: int = 0
     vx: float = 0.0
     vy: float = 0.0
+    pred_box: list[float] = field(default_factory=list)
+
+    def apply_cmc(self, affine: np.ndarray) -> None:
+        """Propagate last camera-compensated reference box & velocity by current frame CMC."""
+        if self.pred_box:
+            self.pred_box = warp_box(self.pred_box, affine)
+        self.vx, self.vy = warp_velocity(self.vx, self.vy, affine)
 
     def add(self, frame_idx: int, box: list[float], conf: float) -> None:
         if self.observations:
-            prev_frame = max(self.observations)
-            dt = max(1, frame_idx - prev_frame)
-            prev_box = self.observations[prev_frame]
-            pcx = (prev_box[0] + prev_box[2]) * 0.5
-            pcy = (prev_box[1] + prev_box[3]) * 0.5
+            dt = max(1, frame_idx - self.last_frame)
+            ref_box = self.pred_box if self.pred_box else self.observations[self.last_frame]
+            pcx = (ref_box[0] + ref_box[2]) * 0.5
+            pcy = (ref_box[1] + ref_box[3]) * 0.5
             ncx = (box[0] + box[2]) * 0.5
             ncy = (box[1] + box[3]) * 0.5
             inst_vx = (ncx - pcx) / dt
@@ -64,12 +70,13 @@ class _ActiveTrack:
             self.vx = 0.6 * inst_vx + 0.4 * self.vx
             self.vy = 0.6 * inst_vy + 0.4 * self.vy
         self.observations[frame_idx] = list(box)
+        self.pred_box = list(box)
         self.confs.append(conf)
         self.last_frame = frame_idx
 
     def predict(self, frame_idx: int) -> list[float]:
         dt = max(0, frame_idx - self.last_frame)
-        b = self.observations[self.last_frame]
+        b = self.pred_box if self.pred_box else self.observations[self.last_frame]
         dx = self.vx * dt
         dy = self.vy * dt
         return [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
@@ -80,25 +87,22 @@ def _associate(
     dets: list[Detection],
     frame_idx: int,
     iou_thres: float = 0.20,
-    cmc_affine: np.ndarray | None = None,
+    dist_ratio_thres: float = 1.2,
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
     if not tracks or not dets:
         return [], list(range(len(tracks))), list(range(len(dets)))
 
-    preds = [
-        warp_box(t.predict(frame_idx), cmc_affine)
-        if cmc_affine is not None
-        else t.predict(frame_idx)
-        for t in tracks
-    ]
-    t_boxes = np.array(preds, dtype=np.float32)
+    t_boxes = np.array([t.predict(frame_idx) for t in tracks], dtype=np.float32)
     d_boxes = np.array([d.box for d in dets], dtype=np.float32)
     ious = _iou_matrix(t_boxes, d_boxes)
     dists = _center_dist_matrix(t_boxes, d_boxes)
     t_widths = np.maximum(16.0, t_boxes[:, 2] - t_boxes[:, 0])
+    norm_dists = dists / t_widths[:, None]
 
-    # Combined cost: prefer IoU, allow normalized center distance for fast-moving small boxes
-    cost = 1.0 - ious
+    valid = (ious >= iou_thres) | (norm_dists <= dist_ratio_thres)
+    # Hybrid DIoU-style cost resolves degeneracy when multiple small boxes have IoU == 0
+    cost = (1.0 - ious) + 0.25 * np.minimum(norm_dists, 4.0)
+    cost = np.where(valid, cost, 1e4)
     row_ind, col_ind = linear_sum_assignment(cost)
 
     matched: list[tuple[int, int]] = []
@@ -106,7 +110,7 @@ def _associate(
     unmatched_d = set(range(len(dets)))
 
     for r, c in zip(row_ind, col_ind, strict=True):
-        if ious[r, c] >= iou_thres or dists[r, c] <= t_widths[r] * 1.2:
+        if valid[r, c]:
             matched.append((int(r), int(c)))
             unmatched_t.discard(int(r))
             unmatched_d.discard(int(c))
@@ -178,44 +182,72 @@ def fill_and_extrapolate(
     return dense
 
 
+def _rdp_segment(
+    seg_frames: list[int],
+    dense: dict[int, list[float]],
+    epsilon_px: float,
+    max_span: int,
+) -> list[int]:
+    """4D Ramer-Douglas-Peucker simplification with bounded L_inf pixel error and max span."""
+    if len(seg_frames) <= 2:
+        return list(seg_frames)
+
+    pts = np.array([dense[f] for f in seg_frames], dtype=np.float64)
+    ts = np.array(seg_frames, dtype=np.float64)
+    keep_mask = np.zeros(len(seg_frames), dtype=bool)
+    keep_mask[0] = True
+    keep_mask[-1] = True
+
+    stack: list[tuple[int, int]] = [(0, len(seg_frames) - 1)]
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 - i0 <= 1:
+            continue
+        t0, t1 = ts[i0], ts[i1]
+        dt = max(1.0, t1 - t0)
+        alphas = ((ts[i0 + 1 : i1] - t0) / dt)[:, None]
+        interp = (1.0 - alphas) * pts[i0] + alphas * pts[i1]
+        errs = np.max(np.abs(pts[i0 + 1 : i1] - interp), axis=1)
+        rel_idx = int(np.argmax(errs))
+        max_err = float(errs[rel_idx])
+
+        if max_err > epsilon_px:
+            split = i0 + 1 + rel_idx
+            keep_mask[split] = True
+            stack.append((i0, split))
+            stack.append((split, i1))
+        elif (t1 - t0) > max_span:
+            split = (i0 + i1) // 2
+            keep_mask[split] = True
+            stack.append((i0, split))
+            stack.append((split, i1))
+
+    return [seg_frames[i] for i in range(len(seg_frames)) if keep_mask[i]]
+
+
 def simplify_to_keyframes(
     dense: dict[int, list[float]],
     width: int,
     height: int,
     stride: int = config.KEYFRAME_STRIDE,
-    turn_tol_px: float = 4.0,
+    turn_tol_px: float = 1.5,
 ) -> list[dict[str, Any]]:
-    """Downsample dense frame boxes to normalized keyframes using stride + turning points."""
+    """Downsample dense frame boxes via 4D RDP with strict bounded error and max gap cap."""
     frames = sorted(dense)
     if not frames:
         return []
 
-    kept_frames: list[int] = [frames[0]]
-    for i in range(1, len(frames) - 1):
-        f_prev = kept_frames[-1]
-        f_curr = frames[i]
-        f_next = frames[i + 1]
+    segments: list[list[int]] = [[frames[0]]]
+    for f in frames[1:]:
+        if f - segments[-1][-1] > 1:
+            segments.append([f])
+        else:
+            segments[-1].append(f)
 
-        # Break across large un-interpolated gaps
-        if f_curr - frames[i - 1] > 1 or f_next - f_curr > 1:
-            kept_frames.append(f_curr)
-            continue
-
-        if f_curr - f_prev >= stride:
-            kept_frames.append(f_curr)
-            continue
-
-        # Check deviation from linear segment [f_prev -> f_next]
-        b_prev = np.array(dense[f_prev], dtype=np.float32)
-        b_next = np.array(dense[f_next], dtype=np.float32)
-        b_curr = np.array(dense[f_curr], dtype=np.float32)
-        alpha = (f_curr - f_prev) / max(1, f_next - f_prev)
-        interp = (1.0 - alpha) * b_prev + alpha * b_next
-        if float(np.max(np.abs(b_curr - interp))) > turn_tol_px:
-            kept_frames.append(f_curr)
-
-    if frames[-1] != kept_frames[-1]:
-        kept_frames.append(frames[-1])
+    max_span = max(stride, config.TRACK_MAX_GAP)
+    kept_frames: list[int] = []
+    for seg in segments:
+        kept_frames.extend(_rdp_segment(seg, dense, epsilon_px=turn_tol_px, max_span=max_span))
 
     keyframes: list[dict[str, Any]] = []
     for f in kept_frames:
@@ -274,6 +306,16 @@ class MultiTargetTracker:
         vehicles: list[list[float]] | None = None,
         cmc_affine: np.ndarray | None = None,
     ) -> None:
+        # Step 0: Propagate all active/lost track states by current frame camera motion (CMC)
+        if cmc_affine is not None:
+            for pool in self._tracks_by_cat.values():
+                for t in pool:
+                    if frame_idx - t.last_frame <= config.TRACK_MAX_GAP:
+                        t.apply_cmc(cmc_affine)
+            for vt in self._vehicle_tracks:
+                if frame_idx - vt.last_frame <= config.VEHICLE_TRACK_MAX_GAP:
+                    vt.apply_cmc(cmc_affine)
+
         by_cat: dict[str, list[Detection]] = {}
         for det in detections:
             by_cat.setdefault(det.category, []).append(det)
@@ -284,12 +326,12 @@ class MultiTargetTracker:
             high = [d for d in cat_dets if d.conf >= config.TRACK_HIGH_CONF]
             low = [d for d in cat_dets if config.TRACK_LOW_CONF <= d.conf < config.TRACK_HIGH_CONF]
 
-            matched_hi, unm_t, unm_d_hi = _associate(active, high, frame_idx, cmc_affine=cmc_affine)
+            matched_hi, unm_t, unm_d_hi = _associate(active, high, frame_idx)
             for ti, di in matched_hi:
                 active[ti].add(frame_idx, high[di].box, high[di].conf)
 
             rem_tracks = [active[ti] for ti in unm_t]
-            matched_lo, _, unm_d_lo = _associate(rem_tracks, low, frame_idx, cmc_affine=cmc_affine)
+            matched_lo, _, unm_d_lo = _associate(rem_tracks, low, frame_idx)
             for rti, di in matched_lo:
                 rem_tracks[rti].add(frame_idx, low[di].box, low[di].conf)
 
@@ -313,9 +355,7 @@ class MultiTargetTracker:
                 for t in self._vehicle_tracks
                 if frame_idx - t.last_frame <= config.VEHICLE_TRACK_MAX_GAP
             ]
-            matched_v, _, unm_v = _associate(
-                v_active, v_dets, frame_idx, iou_thres=0.3, cmc_affine=cmc_affine
-            )
+            matched_v, _, unm_v = _associate(v_active, v_dets, frame_idx, iou_thres=0.3)
             for ti, di in matched_v:
                 v_active[ti].add(frame_idx, v_dets[di].box, 1.0)
             for di in unm_v:

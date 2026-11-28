@@ -40,21 +40,70 @@ def test_cmc_estimates_camera_translation_ignoring_moving_foreground() -> None:
 
 def test_tracker_maintains_id_across_sudden_camera_shake_with_cmc() -> None:
     tracker = MultiTargetTracker(width=1000, height=1000)
-    # Sudden +80px jump on frame 5 (larger than box width 50px) compensated by cmc_affine
-    for f in range(10):
-        dx = 80.0 if f >= 5 else 0.0
-        affine = (
-            np.array([[1.0, 0.0, 80.0], [0.0, 1.0, 0.0]], dtype=np.float32)
-            if f == 5
-            else np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
-        )
-        tracker.update(
-            f,
-            [Detection("plate", [200.0 + dx, 400.0, 250.0 + dx, 420.0], 0.85)],
-            cmc_affine=affine,
-        )
-    tracks, _, _ = tracker.finalize(total_frames=10)
+    # Sudden +160px jump on frame 5 (> 3x box width; would pollute vx=+96px without CMC state prop)
+    # plus an occlusion on frame 6 during another +40px camera pan
+    pos = 200.0
+    for f in range(12):
+        step_dx = 160.0 if f == 5 else (40.0 if f == 6 else 0.0)
+        pos += step_dx
+        affine = np.array([[1.0, 0.0, step_dx], [0.0, 1.0, 0.0]], dtype=np.float32)
+        dets = [] if f == 6 else [Detection("plate", [pos, 400.0, pos + 50.0, 420.0], 0.85)]
+        tracker.update(f, dets, cmc_affine=affine)
+    tracks, _, _ = tracker.finalize(total_frames=12)
     assert len(tracks) == 1
+
+
+def test_warp_box_does_not_inflate_aabb_under_camera_roll() -> None:
+    theta = np.deg2rad(15.0)
+    c, s = float(np.cos(theta)), float(np.sin(theta))
+    rot = np.array([[c, -s, 0.0], [s, c, 0.0]], dtype=np.float32)
+    b = [100.0, 200.0, 160.0, 220.0]  # 60x20
+    for _ in range(10):
+        b = warp_box(b, rot)
+    assert abs((b[2] - b[0]) - 60.0) < 1e-4
+    assert abs((b[3] - b[1]) - 20.0) < 1e-4
+
+
+def test_zero_iou_two_plates_disambiguated_by_hybrid_distance_cost() -> None:
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    # Two thin plates (width 30, height 8) jumping +12px in y per frame -> IoU == 0 every frame!
+    for f in range(8):
+        y_top = 100.0 + f * 12.0
+        y_bot = 500.0 + f * 12.0
+        dets = [
+            Detection("plate", [200.0, y_bot, 230.0, y_bot + 8.0], 0.85),
+            Detection("plate", [200.0, y_top, 230.0, y_top + 8.0], 0.85),
+        ]
+        tracker.update(f, dets)
+    tracks, _, _ = tracker.finalize(total_frames=8)
+    assert len(tracks) == 2
+
+
+def test_time_aware_hampel_preserves_post_gap_shift() -> None:
+    # Segment 1 (0..4) at rx=0.30..0.60, 40-frame gap, Segment 2 (45..47) shifted to 0.42..0.72
+    rel_obs = {f: [0.30, 0.60, 0.60, 0.72] for f in range(5)}
+    for f in (45, 46, 47):
+        rel_obs[f] = [0.42, 0.60, 0.72, 0.72]
+    cleaned = reject_relative_outliers(rel_obs)
+    assert all(f in cleaned for f in (45, 46, 47))
+
+
+def test_rdp_simplification_bounds_error_and_respects_max_gap() -> None:
+    from core.tracker import simplify_to_keyframes
+
+    # Curved 40-frame trajectory
+    dense = {}
+    for f in range(40):
+        x = 100.0 + 5.0 * f + 25.0 * np.sin(f / 6.0)
+        y = 300.0 + 18.0 * np.cos(f / 5.0)
+        dense[f] = [x, y, x + 50.0, y + 16.0]
+    kfs = simplify_to_keyframes(dense, width=1000, height=1000, turn_tol_px=1.5)
+    assert len(kfs) < 25  # Compressed relative to 40 dense frames
+    for f in range(40):
+        interp = interpolate_box_at_frame(kfs, f)
+        assert interp is not None
+        err_px = max(abs(interp[j] * 1000.0 - dense[f][j]) for j in range(4))
+        assert err_px <= 1.55
 
 
 def test_reject_relative_outliers_drops_single_frame_glitch() -> None:

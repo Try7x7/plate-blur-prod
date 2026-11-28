@@ -9,19 +9,34 @@ IDENTITY_AFFINE = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
 
 
 def warp_box(box: list[float], affine: np.ndarray) -> list[float]:
-    """Warp an xyxy pixel box using a 2x3 affine matrix."""
+    """Warp an xyxy box via center affine transform + isotropic scale (avoids AABB roll bloat)."""
     x1, y1, x2, y2 = box
-    corners = np.array(
-        [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
-        dtype=np.float64,
-    )
-    warped = corners @ affine.astype(np.float64).T
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    bw = max(0.0, x2 - x1)
+    bh = max(0.0, y2 - y1)
+
+    m = affine.astype(np.float64)
+    ncx = m[0, 0] * cx + m[0, 1] * cy + m[0, 2]
+    ncy = m[1, 0] * cx + m[1, 1] * cy + m[1, 2]
+    det = m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0]
+    scale = float(np.sqrt(max(0.0, abs(det))))
+    nbw = bw * scale
+    nbh = bh * scale
     return [
-        float(np.min(warped[:, 0])),
-        float(np.min(warped[:, 1])),
-        float(np.max(warped[:, 0])),
-        float(np.max(warped[:, 1])),
+        float(ncx - nbw * 0.5),
+        float(ncy - nbh * 0.5),
+        float(ncx + nbw * 0.5),
+        float(ncy + nbh * 0.5),
     ]
+
+
+def warp_velocity(vx: float, vy: float, affine: np.ndarray) -> tuple[float, float]:
+    """Transform a 2D velocity vector by the linear 2x2 part of an affine matrix."""
+    m = affine.astype(np.float64)
+    nvx = float(m[0, 0] * vx + m[0, 1] * vy)
+    nvy = float(m[1, 0] * vx + m[1, 1] * vy)
+    return nvx, nvy
 
 
 class CameraMotionEstimator:
@@ -79,11 +94,9 @@ class CameraMotionEstimator:
                         pts[good], nxt[good], method=cv2.RANSAC, ransacReprojThreshold=3.0
                     )
                     if m is not None and np.all(np.isfinite(m)):
-                        # Scale translation back to full-resolution pixels
                         m_full = m.astype(np.float32)
                         m_full[0, 2] /= self.scale
                         m_full[1, 2] /= self.scale
-                        # Guard against degenerate scale estimates
                         det_scale = float(np.hypot(m_full[0, 0], m_full[0, 1]))
                         if 0.85 <= det_scale <= 1.15:
                             affine = m_full

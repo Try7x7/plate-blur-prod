@@ -1,4 +1,4 @@
-"""Outlier rejection (Hampel on relative coords) and split-window zero-phase smoothing."""
+"""Time-aware Hampel outlier rejection and log-space split-window zero-phase smoothing."""
 
 from __future__ import annotations
 
@@ -15,19 +15,30 @@ def _clamp_box(box: list[float], width: int, height: int) -> list[float]:
 
 def hampel_outlier_mask(
     values: np.ndarray,
+    frame_indices: np.ndarray | None = None,
     window: int = 7,
+    max_dt: int = 6,
+    min_neighbors: int = 4,
     n_sigma: float = 3.5,
     min_mad: float = 0.015,
 ) -> np.ndarray:
-    """Return boolean mask of Hampel outliers in a 1D series."""
+    """Return boolean mask of Hampel outliers using true frame-time neighborhoods."""
     n = len(values)
     mask = np.zeros(n, dtype=bool)
-    if n < 5:
+    if n < min_neighbors:
         return mask
+
     r = window // 2
     for i in range(n):
-        lo, hi = max(0, i - r), min(n, i + r + 1)
-        seg = values[lo:hi]
+        if frame_indices is not None:
+            fi = int(frame_indices[i])
+            seg = values[np.abs(frame_indices - fi) <= max_dt]
+            if len(seg) < min_neighbors:
+                continue
+        else:
+            lo, hi = max(0, i - r), min(n, i + r + 1)
+            seg = values[lo:hi]
+
         med = float(np.median(seg))
         mad = float(np.median(np.abs(seg - med)))
         sigma = 1.4826 * max(mad, min_mad)
@@ -39,27 +50,38 @@ def hampel_outlier_mask(
 def reject_relative_outliers(
     rel_obs: dict[int, list[float]],
     window: int = 7,
+    max_dt: int = 6,
     n_sigma: float = 3.5,
 ) -> dict[int, list[float]]:
-    """Reject sudden glitch frames in vehicle-relative (rcx, rcy, rw, rh) space.
+    """Reject sudden glitch frames in vehicle-relative (rcx, rcy, log rw, log rh) space.
 
-    Operating in vehicle-relative space makes outlier rejection invariant to camera shake.
+    Operating in vehicle-relative space with time-bounded neighborhoods prevents both
+    camera-shake false rejections and cross-gap median contamination.
     """
     frames = sorted(rel_obs)
     if len(frames) < 5:
         return dict(rel_obs)
 
+    f_arr = np.array(frames, dtype=np.int64)
     arr = np.array([rel_obs[f] for f in frames], dtype=np.float64)
     rcx = (arr[:, 0] + arr[:, 2]) * 0.5
     rcy = (arr[:, 1] + arr[:, 3]) * 0.5
-    rw = arr[:, 2] - arr[:, 0]
-    rh = arr[:, 3] - arr[:, 1]
+    log_rw = np.log(np.maximum(1e-4, arr[:, 2] - arr[:, 0]))
+    log_rh = np.log(np.maximum(1e-4, arr[:, 3] - arr[:, 1]))
 
     bad = (
-        hampel_outlier_mask(rcx, window=window, n_sigma=n_sigma, min_mad=0.025)
-        | hampel_outlier_mask(rcy, window=window, n_sigma=n_sigma, min_mad=0.025)
-        | hampel_outlier_mask(rw, window=window, n_sigma=n_sigma, min_mad=0.020)
-        | hampel_outlier_mask(rh, window=window, n_sigma=n_sigma, min_mad=0.015)
+        hampel_outlier_mask(
+            rcx, f_arr, window=window, max_dt=max_dt, n_sigma=n_sigma, min_mad=0.025
+        )
+        | hampel_outlier_mask(
+            rcy, f_arr, window=window, max_dt=max_dt, n_sigma=n_sigma, min_mad=0.025
+        )
+        | hampel_outlier_mask(
+            log_rw, f_arr, window=window, max_dt=max_dt, n_sigma=n_sigma, min_mad=0.06
+        )
+        | hampel_outlier_mask(
+            log_rh, f_arr, window=window, max_dt=max_dt, n_sigma=n_sigma, min_mad=0.06
+        )
     )
     cleaned = {f: rel_obs[f] for i, f in enumerate(frames) if not bad[i]}
     return cleaned if len(cleaned) >= 2 else dict(rel_obs)
@@ -72,7 +94,7 @@ def smooth_dense_track(
     center_win: int = 5,
     size_win: int = 15,
 ) -> dict[int, list[float]]:
-    """Split-window zero-phase smoothing: short window for center, longer median+tri for size."""
+    """Zero-phase smoothing: linear-space short window for center, log-space median+tri for size."""
     frames = sorted(dense)
     if len(frames) < 3:
         return dense
@@ -113,18 +135,18 @@ def smooth_dense_track(
         arr = np.array([dense[f] for f in seg], dtype=np.float32)
         cx = (arr[:, 0] + arr[:, 2]) * 0.5
         cy = (arr[:, 1] + arr[:, 3]) * 0.5
-        bw = arr[:, 2] - arr[:, 0]
-        bh = arr[:, 3] - arr[:, 1]
+        log_bw = np.log(np.maximum(1.0, arr[:, 2] - arr[:, 0]))
+        log_bh = np.log(np.maximum(1.0, arr[:, 3] - arr[:, 1]))
 
         scx = _tri_smooth(cx, center_win)
         scy = _tri_smooth(cy, center_win)
         eff_sz_win = min(size_win, len(seg) if len(seg) % 2 == 1 else len(seg) - 1)
         if eff_sz_win >= 5:
-            sbw = _tri_smooth(_med_smooth(bw, eff_sz_win), eff_sz_win)
-            sbh = _tri_smooth(_med_smooth(bh, eff_sz_win), eff_sz_win)
+            sbw = np.exp(_tri_smooth(_med_smooth(log_bw, eff_sz_win), eff_sz_win))
+            sbh = np.exp(_tri_smooth(_med_smooth(log_bh, eff_sz_win), eff_sz_win))
         else:
-            sbw = _tri_smooth(bw, center_win)
-            sbh = _tri_smooth(bh, center_win)
+            sbw = np.exp(_tri_smooth(log_bw, center_win))
+            sbh = np.exp(_tri_smooth(log_bh, center_win))
 
         for i, f in enumerate(seg):
             smoothed[f] = _clamp_box(
