@@ -520,7 +520,16 @@ class MultiTargetTracker:
 
             for tr, parent_vid in anchored_items:
                 max_conf = max(tr.confs) if tr.confs else 0.0
+                if len(tr.observations) < config.TRACK_MIN_HITS:
+                    continue
                 if cat == "plate":
+                    if parent_vid is None and dense_vehicles:
+                        max_w = max(
+                            (b[2] - b[0] for b in tr.observations.values()),
+                            default=0.0,
+                        )
+                        if max_w < config.UNANCHORED_PLATE_MIN_WIDTH:
+                            continue
                     kept_plate_tracks.append(tr)
                     if max_conf < 0.30 and len(tr.observations) <= 4:
                         review_reasons.append(

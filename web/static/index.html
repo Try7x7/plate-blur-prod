@@ -23,7 +23,10 @@
     .badge.warn { background:rgba(245,158,11,.2); color:#fbbf24; }
     .badge.ok { background:rgba(34,197,94,.2); color:#4ade80; }
     .actions { display:flex; gap:8px; flex-wrap:wrap; }
-    #jobsBox { margin-bottom:16px; font-size:13px; color:var(--muted); }
+    #jobsBox { margin-bottom:16px; font-size:12px; color:var(--muted); background:#0b1120; border:1px solid var(--border); border-radius:8px; padding:10px 14px; }
+    .job-row { display:flex; gap:10px; padding:3px 0; border-bottom:1px solid #1e293b; font-family:monospace; }
+    .job-row:last-child { border-bottom:none; }
+    .st-running { color:#38bdf8; } .st-completed { color:#4ade80; } .st-failed { color:#f87171; } .st-cancelled { color:#fbbf24; }
   </style>
 </head>
 <body>
@@ -63,14 +66,26 @@
       return r.json();
     }
 
+    function fmtTime(ts) {
+      if (!ts) return '-';
+      const d = new Date(ts * 1000);
+      return d.toLocaleTimeString('zh-CN', { hour12: false });
+    }
+
     async function loadVideos() {
       videos = await api('/api/videos');
       renderList();
       const jobs = await api('/api/jobs');
-      const active = jobs.filter(j => j.status === 'running' || j.status === 'pending');
-      document.getElementById('jobsBox').innerHTML = active.length
-        ? active.map(j => `队列任务 [${j.kind}] ${j.video_id}: ${j.status} (${j.progress}/${j.total})`).join('<br>')
-        : '当前无运行中任务';
+      const recent = jobs.slice(0, 8);
+      document.getElementById('jobsBox').innerHTML = recent.length
+        ? '<div style="margin-bottom:6px;color:#cbd5e1;font-weight:600;">最近任务日志（最近 8 条）</div>' +
+          recent.map(j => {
+            const t = fmtTime(j.finished_at || j.started_at || j.created_at);
+            const prog = j.total ? ` (${j.progress}/${j.total})` : '';
+            const kindLabel = j.kind === 'detect' ? '追踪检测' : '视频渲染';
+            return `<div class="job-row"><span style="color:#64748b;">[${t}]</span><span class="st-${j.status}">[${j.status}]</span><span>${kindLabel} · <strong>${j.video_id}</strong>${prog}</span><span style="color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${j.message || ''}</span></div>`;
+          }).join('')
+        : '暂无任务记录';
     }
 
     function renderList() {
@@ -88,13 +103,18 @@
         const cls = v.needs_review ? 'review' : (v.blurred ? 'blurred' : '');
         const badges = [
           v.needs_review ? '<span class="badge warn">待复核</span>' : '',
+          v.output_stale ? '<span class="badge warn">成片已旧(需重渲染)</span>' : '',
           v.blurred ? '<span class="badge ok">已打码</span>' : '',
         ].join('');
+        const timeMeta = [
+          v.tracks_mtime ? `追踪: ${fmtTime(v.tracks_mtime)}` : '未追踪',
+          v.output_mtime ? `成片: ${fmtTime(v.output_mtime)}` : '未渲染',
+        ].join(' · ');
         return `
           <div class="card ${cls}">
             <div>
               <strong>${v.filename}</strong>${badges}
-              <div class="meta">${v.width || '?'}x${v.height || '?'} @ ${(v.fps || 0).toFixed(2)}fps · 帧数: ${v.total_frames || '?'} · 轨迹: ${v.track_count}</div>
+              <div class="meta">${v.width || '?'}x${v.height || '?'} @ ${(v.fps || 0).toFixed(2)}fps · 帧数: ${v.total_frames || '?'} · 轨迹: ${v.track_count} · ${timeMeta}</div>
             </div>
             <div class="actions">
               <button onclick="triggerDetect('${v.id}')">1. 检测</button>

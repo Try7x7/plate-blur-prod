@@ -222,8 +222,10 @@ class JobManager:
                 if not job or job["status"] != "pending":
                     continue
                 job["status"] = "running"
+                job["started_at"] = time.time()
                 job["message"] = "Running"
                 self._save_state()
+                print(f"[job] START {job['kind']} {job['video_id']} (id={job_id})", flush=True)
 
             try:
                 self._execute_job(job_id)
@@ -231,8 +233,14 @@ class JobManager:
                 with self._lock:
                     if self._jobs[job_id]["status"] != "cancelled":
                         self._jobs[job_id]["status"] = "failed"
+                        self._jobs[job_id]["finished_at"] = time.time()
                         self._jobs[job_id]["message"] = str(exc)
                         self._save_state()
+                        print(
+                            f"[job] FAIL {self._jobs[job_id]['kind']} "
+                            f"{self._jobs[job_id]['video_id']}: {exc}",
+                            flush=True,
+                        )
 
     def _execute_job(self, job_id: str) -> None:
         job = self._jobs[job_id]
@@ -306,15 +314,24 @@ class JobManager:
         with self._lock:
             if self._jobs[job_id]["status"] == "cancelled":
                 if job["kind"] == "render":
-                    out_path.unlink(missing_ok=True)
+                    out_path.with_name(f".{out_path.stem}.rendering{out_path.suffix}").unlink(
+                        missing_ok=True
+                    )
+                self._jobs[job_id]["finished_at"] = time.time()
+                self._save_state()
+                print(f"[job] CANCELLED {job['kind']} {vid}", flush=True)
                 return
             if rc != 0:
                 if job["kind"] == "render":
-                    out_path.unlink(missing_ok=True)
+                    out_path.with_name(f".{out_path.stem}.rendering{out_path.suffix}").unlink(
+                        missing_ok=True
+                    )
                 raise RuntimeError(f"Process exited with code {rc}: {last_line}")
             self._jobs[job_id]["status"] = "completed"
+            self._jobs[job_id]["finished_at"] = time.time()
             self._jobs[job_id]["message"] = last_line or "Completed"
             self._save_state()
+            print(f"[job] DONE {job['kind']} {vid}: {last_line}", flush=True)
 
 
 jobs = JobManager()
@@ -385,6 +402,12 @@ def list_videos() -> list[dict[str, Any]]:
             except Exception:
                 blurred = True
 
+        tracks_mtime = tr_path.stat().st_mtime if tr_path.exists() else None
+        output_mtime = out_path.stat().st_mtime if out_path.exists() else None
+        output_stale = bool(
+            tracks_mtime is not None and output_mtime is not None and tracks_mtime > output_mtime
+        )
+
         latest_job = next((j for j in all_jobs if j["video_id"] == vid), None)
         items.append(
             {
@@ -392,10 +415,13 @@ def list_videos() -> list[dict[str, Any]]:
                 "filename": p.name,
                 **meta,
                 "has_tracks": tr_path.exists(),
+                "tracks_mtime": tracks_mtime,
                 "track_count": track_count,
                 "needs_review": needs_review,
                 "blurred": blurred,
                 "has_output": out_path.exists(),
+                "output_mtime": output_mtime,
+                "output_stale": output_stale,
                 "latest_job": latest_job,
             }
         )

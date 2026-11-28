@@ -55,7 +55,7 @@ def probe_video(input_path: str | Path) -> VideoInfo:
         "json",
         str(input_path),
     ]
-    raw = subprocess.check_output(cmd, text=True)
+    raw = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
     info = json.loads(raw)
     streams = info.get("streams") or []
     if not streams:
@@ -124,7 +124,7 @@ def check_blur_metadata(input_path: str | Path) -> dict[str, object]:
         "json",
         str(input_path),
     ]
-    raw = subprocess.check_output(cmd, text=True)
+    raw = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
     info = json.loads(raw)
     comment = ((info.get("format") or {}).get("tags") or {}).get("comment", "") or ""
     parts = {}

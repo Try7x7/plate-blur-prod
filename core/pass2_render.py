@@ -90,8 +90,9 @@ def run_pass2(
     targets = list(data.get("enabled_targets") or ["plate"])
 
     reader = start_reader_proc(input_path, info.fps)
+    tmp_output = output_path.with_name(f".{output_path.stem}.rendering{output_path.suffix}")
     writer = start_writer_proc(
-        output_path=output_path,
+        output_path=tmp_output,
         input_path=input_path,
         width=info.width,
         height=info.height,
@@ -152,9 +153,13 @@ def run_pass2(
         r_rc, r_err = close_proc_safely(reader, stderr_chunks=r_err_chunks, threads=[t_r])
 
     if w_rc != 0:
+        tmp_output.unlink(missing_ok=True)
         raise RuntimeError(f"FFmpeg encode failed (rc={w_rc}): {w_err}")
     if r_rc != 0 and frame_idx == 0:
+        tmp_output.unlink(missing_ok=True)
         raise RuntimeError(f"FFmpeg decode failed (rc={r_rc}): {r_err}")
+
+    tmp_output.replace(output_path)
 
     return {
         "status": "ok",
