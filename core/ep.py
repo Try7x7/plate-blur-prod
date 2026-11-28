@@ -31,7 +31,9 @@ class _InputMeta:
 class NativeOpenVINOSession:
     """Minimal InferenceSession-compatible wrapper over native openvino.Core."""
 
-    def __init__(self, model_path: str, device: str | None = None) -> None:
+    def __init__(
+        self, model_path: str, device: str | None = None, input_size: int | None = None
+    ) -> None:
         import openvino as ov
 
         core = ov.Core()
@@ -50,6 +52,8 @@ class NativeOpenVINOSession:
                 requested = "CPU"
 
         model = core.read_model(model_path)
+        if input_size is not None and model.inputs[0].partial_shape.is_dynamic:
+            model.reshape({model.inputs[0].any_name: [1, 3, input_size, input_size]})
         try:
             self._compiled = core.compile_model(model, requested)
             self._device = requested
@@ -125,13 +129,13 @@ def _create_ort_session(model_str: str, forced: str) -> Any:
     return sess
 
 
-def create_session(model_path: str | Path) -> Any:
+def create_session(model_path: str | Path, input_size: int | None = None) -> Any:
     """Create an inference session using native OpenVINO or ONNX Runtime."""
     model_str = str(model_path)
     forced = (os.environ.get("PLATE_EP") or "").strip().lower()
 
     if forced == "openvino":
-        sess = NativeOpenVINOSession(model_str)
+        sess = NativeOpenVINOSession(model_str, input_size=input_size)
         print(f"[ep] {model_str} -> {sess.get_providers()}")
         return sess
 
@@ -144,6 +148,6 @@ def create_session(model_path: str | Path) -> Any:
 
         return _create_ort_session(model_str, forced="")
     except ImportError:
-        sess = NativeOpenVINOSession(model_str)
+        sess = NativeOpenVINOSession(model_str, input_size=input_size)
         print(f"[ep] {model_str} -> {sess.get_providers()}")
         return sess

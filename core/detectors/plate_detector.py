@@ -134,9 +134,13 @@ class PlateDetector(BaseDetector):
         self.plate_conf = plate_conf
         self.plate_iou = plate_iou
 
-        self.plate_sess: Any = create_session(plate_model)
+        self.plate_sess: Any = create_session(plate_model, input_size=config.PLATE_IMGSZ)
         self.plate_in = self.plate_sess.get_inputs()[0].name
-        self.vehicle_sess: Any | None = create_session(vehicle_model) if high_precision else None
+        self.vehicle_sess: Any | None = (
+            create_session(vehicle_model, input_size=config.YOLO_VEHICLE_IMGSZ)
+            if high_precision
+            else None
+        )
         self.vehicle_in = (
             self.vehicle_sess.get_inputs()[0].name if self.vehicle_sess is not None else ""
         )
@@ -184,7 +188,11 @@ class PlateDetector(BaseDetector):
                 if cx2 - cx1 < 16 or cy2 - cy1 < 16:
                     continue
                 crop = frame[cy1:cy2, cx1:cx2]
+                crop_area = float((cx2 - cx1) * (cy2 - cy1))
                 for conf, box in self._run_plate(crop):
+                    box_area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+                    if box_area > crop_area * config.VEHICLE_CROP_MAX_PLATE_AREA_RATIO:
+                        continue
                     candidates.append(
                         (conf, [box[0] + cx1, box[1] + cy1, box[2] + cx1, box[3] + cy1])
                     )

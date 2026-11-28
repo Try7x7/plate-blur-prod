@@ -17,7 +17,7 @@ def test_quality_filter_rejects_tiny_and_blurry() -> None:
             frame[y, x] = (255, 255, 255)
 
     dets = [
-        Detection("plate", [10.0, 10.0, 30.0, 20.0], 0.9),  # too small (20x10)
+        Detection("plate", [10.0, 10.0, 20.0, 14.0], 0.9),  # too small (10x4)
         Detection("plate", [200.0, 50.0, 260.0, 80.0], 0.9),  # flat black -> blurry
         Detection("plate", [50.0, 50.0, 150.0, 90.0], 0.9),  # sharp & large enough
     ]

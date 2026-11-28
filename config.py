@@ -17,8 +17,10 @@ YOLO_VEHICLE_IMGSZ = 640
 VEHICLE_CLASS_IDS = frozenset({2, 3, 5, 7})  # COCO: car, motorcycle, bus, truck
 VEHICLE_CONF_THRES = 0.35
 
-PLATE_MODEL = MODELS_DIR / "plate_v1m.onnx"
-PLATE_IMGSZ = 960
+_PLATE_V1L = MODELS_DIR / "plate_v1l.onnx"
+_PLATE_V1M = MODELS_DIR / "plate_v1m.onnx"
+PLATE_MODEL = _PLATE_V1L if _PLATE_V1L.is_file() else _PLATE_V1M
+PLATE_IMGSZ = 640 if PLATE_MODEL == _PLATE_V1L else 960
 PLATE_CONF_THRES = 0.15  # Low entry threshold for ByteTrack
 PLATE_IOU_THRES = 0.45
 
@@ -26,10 +28,11 @@ PLATE_IOU_THRES = 0.45
 HIGH_PRECISION_MODE = True
 ENABLE_FLIP_TTA = True
 VEHICLE_CROP_PAD = 0.08
+VEHICLE_CROP_MAX_PLATE_AREA_RATIO = 0.35
 
 # Quality filter (evaluated on raw unpadded box)
-MIN_PLATE_WIDTH = 35
-MIN_PLATE_HEIGHT = 14
+MIN_PLATE_WIDTH = 18
+MIN_PLATE_HEIGHT = 6
 MIN_LAPLACIAN_VAR = 60.0
 
 # Default blur padding ratios (relative to box width/height)
