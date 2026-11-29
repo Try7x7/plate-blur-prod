@@ -552,29 +552,49 @@ class MultiTargetTracker:
         interior_rels = cleaned_interior
 
         if len(interior_rels) >= 3:
-            rws = [r[2] - r[0] for r in interior_rels.values()]
-            rhs = [r[3] - r[1] for r in interior_rels.values()]
-            canon_rw = float(np.percentile(rws, 90))
-            canon_rh = float(np.percentile(rhs, 90))
-            full_rels = [r for r in interior_rels.values() if (r[2] - r[0]) >= 0.75 * canon_rw]
-            ref_rcx = float(np.median([(r[0] + r[2]) * 0.5 for r in full_rels]))
-            ref_rcy = float(np.median([(r[1] + r[3]) * 0.5 for r in full_rels]))
+            int_frames = sorted(interior_rels)
+            all_rws = [interior_rels[f][2] - interior_rels[f][0] for f in int_frames]
+            global_canon_rw = float(np.percentile(all_rws, 85))
 
-            for f, r in list(interior_rels.items()):
+            for f in int_frames:
+                r = interior_rels[f]
                 rw = r[2] - r[0]
                 rh = r[3] - r[1]
-                if rw < 0.70 * canon_rw or rh < 0.70 * canon_rh:
+                # Use local window (+/- 90 frames) so 20s perspective changes never warp coordinates
+                local = [interior_rels[k] for k in int_frames if abs(k - f) <= 90]
+                if len(local) < 3:
+                    local = list(interior_rels.values())
+                canon_rw = max(
+                    float(np.percentile([x[2] - x[0] for x in local], 85)),
+                    0.85 * global_canon_rw,
+                )
+                canon_rh = float(np.percentile([x[3] - x[1] for x in local], 75))
+
+                # Only trigger horizontal recovery on true half-plate collapse (rw < 60% canonical);
+                # NEVER pull vertical rcy (tight crop boxes already have accurate vertical center!)
+                if rw < 0.60 * canon_rw:
+                    full_local = [x for x in local if (x[2] - x[0]) >= 0.75 * canon_rw]
+                    if not full_local:
+                        full_local = [
+                            x
+                            for x in interior_rels.values()
+                            if (x[2] - x[0]) >= 0.75 * global_canon_rw
+                        ]
                     rcx = (r[0] + r[2]) * 0.5
                     rcy = (r[1] + r[3]) * 0.5
-                    new_rcx = 0.35 * rcx + 0.65 * ref_rcx if rw < 0.70 * canon_rw else rcx
-                    new_rcy = 0.50 * rcy + 0.50 * ref_rcy if rh < 0.70 * canon_rh else rcy
+                    ref_rcx = (
+                        float(np.median([(x[0] + x[2]) * 0.5 for x in full_local]))
+                        if full_local
+                        else rcx
+                    )
+                    new_rcx = 0.35 * rcx + 0.65 * ref_rcx
                     new_rw = max(rw, 0.90 * canon_rw)
-                    new_rh = max(rh, 0.90 * canon_rh)
+                    new_rh = max(rh, 0.85 * canon_rh)
                     rel_obs[f] = [
                         new_rcx - new_rw * 0.5,
-                        new_rcy - new_rh * 0.5,
+                        rcy - new_rh * 0.5,
                         new_rcx + new_rw * 0.5,
-                        new_rcy + new_rh * 0.5,
+                        rcy + new_rh * 0.5,
                     ]
 
         # Stable pixel height before left/right edge exit (prevents vertical shrink on exit)

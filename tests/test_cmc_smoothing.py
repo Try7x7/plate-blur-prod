@@ -134,3 +134,26 @@ def test_horizontal_exit_preserves_plate_height() -> None:
     assert last_box is not None
     # Height on exit should stay close to pre-exit 24px (>= 20px), not collapse to 10px
     assert (last_box[3] - last_box[1]) * 1000.0 >= 20.0
+
+
+def test_perspective_rcy_shift_with_tight_crop_never_pulls_plate_upward() -> None:
+    """Regression test for IMG_0624 #3 at 16s: tight crop rh must never yank rcy to distant ref."""
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    # Distant 0..39: small car (vh=80), loose plate h=12 (rh=0.15), high in box (rcy=0.25)
+    for f in range(40):
+        vbox = [400.0, 500.0, 500.0, 580.0]
+        pbox = [435.0, 514.0, 465.0, 526.0]  # cy=520 -> rcy=0.25, rh=0.15
+        tracker.update(f, [Detection("plate", pbox, 0.80)], vehicles=[vbox])
+    # Close-up 40..59: larger car (vh=160), tight crop h=14 (rh=0.0875), true cy=608 (rcy=0.425)
+    for f in range(40, 60):
+        vbox = [400.0, 540.0, 600.0, 700.0]
+        pbox = [470.0, 601.0, 530.0, 615.0]  # cy=608 -> rcy=0.425, rw=0.30, rh=0.0875
+        tracker.update(f, [Detection("plate", pbox, 0.85)], vehicles=[vbox])
+
+    tracks, _, _ = tracker.finalize(total_frames=60)
+    assert len(tracks) == 1
+    box50 = interpolate_box_at_frame(tracks[0]["keyframes"], 50)
+    assert box50 is not None
+    cy50 = (box50[1] + box50[3]) * 0.5 * 1000.0
+    # Must stay dead-on true plate center 608px (within 3px), NOT yanked upward toward 580px!
+    assert abs(cy50 - 608.0) <= 3.0
