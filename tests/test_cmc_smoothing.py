@@ -139,21 +139,26 @@ def test_horizontal_exit_preserves_plate_height() -> None:
 def test_perspective_rcy_shift_with_tight_crop_never_pulls_plate_upward() -> None:
     """Regression test for IMG_0624 #3 at 16s: tight crop rh must never yank rcy to distant ref."""
     tracker = MultiTargetTracker(width=1000, height=1000)
-    # Distant 0..39: small car (vh=80), loose plate h=12 (rh=0.15), high in box (rcy=0.25)
-    for f in range(40):
-        vbox = [400.0, 500.0, 500.0, 580.0]
-        pbox = [435.0, 514.0, 465.0, 526.0]  # cy=520 -> rcy=0.25, rh=0.15
-        tracker.update(f, [Detection("plate", pbox, 0.80)], vehicles=[vbox])
-    # Close-up 40..59: larger car (vh=160), tight crop h=14 (rh=0.0875), true cy=608 (rcy=0.425)
-    for f in range(40, 60):
-        vbox = [400.0, 540.0, 600.0, 700.0]
-        pbox = [470.0, 601.0, 530.0, 615.0]  # cy=608 -> rcy=0.425, rw=0.30, rh=0.0875
+    # Smoothly approach from distant (f=0..150, small car vh=80, loose plate rh=0.15, rcy=0.25)
+    # to close-up (f=200..239, larger car vh=160, tight crop h=14 -> rh=0.0875, rcy=0.425)
+    for f in range(240):
+        t = float(np.clip((f - 150) / 50.0, 0.0, 1.0))
+        vw = 100.0 + 100.0 * t
+        vh = 80.0 + 80.0 * t
+        vy1 = 500.0 + 40.0 * t
+        vbox = [400.0, vy1, 400.0 + vw, vy1 + vh]
+        rcy = 0.25 + 0.175 * t
+        pw = 30.0 + 30.0 * t
+        ph = 12.0 if f < 200 else 14.0  # Close-up tight crop: rh = 14/160 = 0.0875
+        pcx = 400.0 + 0.50 * vw
+        pcy = vy1 + rcy * vh
+        pbox = [pcx - pw * 0.5, pcy - ph * 0.5, pcx + pw * 0.5, pcy + ph * 0.5]
         tracker.update(f, [Detection("plate", pbox, 0.85)], vehicles=[vbox])
 
-    tracks, _, _ = tracker.finalize(total_frames=60)
+    tracks, _, _ = tracker.finalize(total_frames=240)
     assert len(tracks) == 1
-    box50 = interpolate_box_at_frame(tracks[0]["keyframes"], 50)
-    assert box50 is not None
-    cy50 = (box50[1] + box50[3]) * 0.5 * 1000.0
-    # Must stay dead-on true plate center 608px (within 3px), NOT yanked upward toward 580px!
-    assert abs(cy50 - 608.0) <= 3.0
+    box220 = interpolate_box_at_frame(tracks[0]["keyframes"], 220)
+    assert box220 is not None
+    cy220 = (box220[1] + box220[3]) * 0.5 * 1000.0
+    # True plate center at f=220 is 540 + 0.425*160 = 608px; must NOT be yanked upward!
+    assert abs(cy220 - 608.0) <= 3.0

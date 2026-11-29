@@ -136,6 +136,86 @@ def fuse_or_nms_boxes(
     return results
 
 
+def merge_colinear_vehicle_fragments(
+    fused: list[tuple[list[float], float, int]],
+    vehicles: list[list[float]],
+) -> list[tuple[list[float], float, int]]:
+    """Merge horizontally split fragments of the same occluded plate (e.g. behind a tree/pole)."""
+    if len(fused) < 2 or not vehicles:
+        return fused
+
+    def _best_vehicle_idx(box: list[float]) -> int | None:
+        pcx = (box[0] + box[2]) * 0.5
+        pcy = (box[1] + box[3]) * 0.5
+        best_idx: int | None = None
+        best_area = float("inf")
+        for idx, v in enumerate(vehicles):
+            if v[0] <= pcx <= v[2] and v[1] <= pcy <= v[3]:
+                va = max(1.0, (v[2] - v[0]) * (v[3] - v[1]))
+                if va < best_area:
+                    best_area = va
+                    best_idx = idx
+        return best_idx
+
+    v_assign = [_best_vehicle_idx(bx) for bx, _, _ in fused]
+    used = [False] * len(fused)
+    out: list[tuple[list[float], float, int]] = []
+
+    for i in range(len(fused)):
+        if used[i]:
+            continue
+        bx_i, sc_i, orig_i = fused[i]
+        vid_i = v_assign[i]
+        if vid_i is None:
+            used[i] = True
+            out.append(fused[i])
+            continue
+
+        vbox = vehicles[vid_i]
+        vw = max(1.0, vbox[2] - vbox[0])
+        cur = list(bx_i)
+        best_sc = sc_i
+        best_orig = orig_i
+        used[i] = True
+
+        for j in range(i + 1, len(fused)):
+            if used[j] or v_assign[j] != vid_i:
+                continue
+            bx_j, sc_j, orig_j = fused[j]
+            wi, hi = max(1.0, cur[2] - cur[0]), max(1.0, cur[3] - cur[1])
+            wj, hj = max(1.0, bx_j[2] - bx_j[0]), max(1.0, bx_j[3] - bx_j[1])
+            # Only merge partial fragments, never two full plates
+            if wi >= 0.28 * vw or wj >= 0.28 * vw:
+                continue
+            cy_i = (cur[1] + cur[3]) * 0.5
+            cy_j = (bx_j[1] + bx_j[3]) * 0.5
+            max_h = max(hi, hj)
+            min_h = max(1.0, min(hi, hj))
+            if abs(cy_i - cy_j) > 0.45 * max_h or (max_h / min_h) > 1.6:
+                continue
+            horiz_gap = max(cur[0], bx_j[0]) - min(cur[2], bx_j[2])
+            if horiz_gap < -4.0 or horiz_gap > 2.2 * max_h:
+                continue
+            union = [
+                min(cur[0], bx_j[0]),
+                min(cur[1], bx_j[1]),
+                max(cur[2], bx_j[2]),
+                max(cur[3], bx_j[3]),
+            ]
+            uw = max(1.0, union[2] - union[0])
+            uh = max(1.0, union[3] - union[1])
+            if uw <= 0.42 * vw and 2.0 <= (uw / uh) <= 6.2:
+                used[j] = True
+                cur = union
+                if sc_j > best_sc:
+                    best_sc = sc_j
+                    best_orig = orig_j
+
+        out.append((cur, best_sc, best_orig))
+
+    return out
+
+
 def decode_yolo(
     raw_output: np.ndarray,
     orig_shape: tuple[int, int],
@@ -295,6 +375,8 @@ class PlateDetector(BaseDetector):
 
         # Filter detections against detected vehicles (reject oversized or roof false positives)
         vehicles = context.get("vehicles") or []
+        if vehicles:
+            fused = merge_colinear_vehicle_fragments(fused, vehicles)
         results: list[Detection] = []
         for bx, sc, orig_idx in fused:
             if vehicles and self._is_invalid_in_vehicle(bx, vehicles):

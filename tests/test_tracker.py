@@ -178,3 +178,85 @@ def test_vehicle_tracks_deduplicated_for_overlapping_car_and_truck() -> None:
     tracker.finalize(total_frames=30)
     vtracks = tracker.get_vehicle_tracks(total_frames=30)
     assert len(vtracks) == 1
+
+
+def test_adjacent_vehicles_never_domino_swap_ids() -> None:
+    """Regression test for IMG_0624 #3: leftmost car dropout must never shift vehicle IDs right."""
+    tracker = MultiTargetTracker(width=1080, height=1920)
+    # Three side-by-side parked cars: left [180..320], Audi [340..530], van [550..750]
+    for f in range(15):
+        vehs = [[340.0, 920.0, 530.0, 1070.0], [550.0, 880.0, 750.0, 1040.0]]
+        if f < 10:
+            vehs.insert(0, [180.0, 900.0, 320.0, 1020.0])
+        else:
+            # New car appears on far right when leftmost car exits
+            vehs.append([770.0, 890.0, 960.0, 1050.0])
+        tracker.update(f, [Detection("plate", [405.0, 995.0, 465.0, 1010.0], 0.78)], vehicles=vehs)
+
+    tracker.finalize(total_frames=15)
+    vtracks = tracker.get_vehicle_tracks(total_frames=15)
+    # Find vehicle track that started on the Audi [340..530]
+    audi_vt = next(
+        vt for vt in vtracks if abs(vt["keyframes"][0]["box"][0] * 1080.0 - 340.0) < 5.0
+    )
+    end_x1 = audi_vt["keyframes"][-1]["box"][0] * 1080.0
+    # Must remain on Audi (~340), NOT jump +210px onto the van (~550)
+    assert abs(end_x1 - 340.0) < 10.0
+
+
+def test_pixel_continuous_plate_never_deleted_by_vehicle_jitter() -> None:
+    """Regression test for IMG_0624 #3 at f=507 & f=525: smooth pixel plate survives vbox jump."""
+    tracker = MultiTargetTracker(width=1000, height=1000)
+    for f in range(25):
+        cx = 500.0 + f * 5.0
+        pbox = [cx - 30.0, 600.0, cx + 30.0, 615.0]
+        # On frames 12..13, vehicle box suddenly shifts +60px right (partial occlusion glitch)
+        shift = 60.0 if f in (12, 13) else 0.0
+        vbox = [cx - 100.0 + shift, 520.0, cx + 100.0 + shift, 680.0]
+        tracker.update(f, [Detection("plate", pbox, 0.76)], vehicles=[vbox])
+
+    tracks, _, _ = tracker.finalize(total_frames=25)
+    assert len(tracks) == 1
+    box12 = interpolate_box_at_frame(tracks[0]["keyframes"], 12)
+    assert box12 is not None
+    cx12 = (box12[0] + box12[2]) * 0.5 * 1000.0
+    # True plate center at f=12 is 560.0; must NOT jump toward 620.0!
+    assert abs(cx12 - 560.0) <= 3.0
+
+
+def test_unconfirmed_low_conf_noise_never_merges_with_real_plate() -> None:
+    """Regression test for IMG_0624 #17: low-conf ground line on emerging car is dropped."""
+    tracker = MultiTargetTracker(width=1080, height=1920)
+    for f in range(80):
+        # Emerging car grows from narrow rear-wheel sliver (w=50) to full car (w=180)
+        vw = min(180.0, 50.0 + f * 2.5)
+        vbox = [1060.0 - vw, 910.0, 1060.0, 1050.0]
+        dets = []
+        if 0 <= f <= 6:
+            # Low-confidence (< TRACK_HIGH_CONF=0.38) ground parking line false positive
+            dets.append(Detection("plate", [1020.0, 1015.0, 1040.0, 1025.0], 0.34))
+        elif f >= 45:
+            # Confirmed real plate once front bumper clears wall
+            dets.append(Detection("plate", [950.0, 1010.0, 1005.0, 1025.0], 0.76))
+        tracker.update(f, dets, vehicles=[vbox])
+
+    tracks, _, _ = tracker.finalize(total_frames=80)
+    assert len(tracks) == 1
+    # Must NOT include the early unconfirmed ground-line frames 0..6
+    assert tracks[0]["keyframes"][0]["frame"] >= 20
+
+
+def test_merge_colinear_vehicle_fragments_unions_split_plate() -> None:
+    """Regression test for IMG_0624 #17 at f=372: left & right fragments split by tree trunk."""
+    from core.detectors.plate_detector import merge_colinear_vehicle_fragments
+
+    vehicles = [[880.0, 910.0, 1060.0, 1050.0], [600.0, 910.0, 780.0, 1050.0]]
+    fused = [
+        ([1040.0, 998.0, 1060.0, 1012.0], 0.65, 0),  # right fragment ("GC")
+        ([1012.0, 1000.0, 1024.0, 1012.0], 0.54, 1),  # left fragment ("8")
+        ([660.0, 1000.0, 720.0, 1014.0], 0.78, 2),  # neighboring car full plate
+    ]
+    merged = merge_colinear_vehicle_fragments(fused, vehicles)
+    assert len(merged) == 2
+    split_union = next(b for b, _, _ in merged if b[0] > 900.0)
+    assert split_union == [1012.0, 998.0, 1060.0, 1012.0]

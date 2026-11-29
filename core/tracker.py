@@ -30,7 +30,7 @@ def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
         0.0, boxes_b[:, 3:4] - boxes_b[:, 1:2]
     )
     union = area_a + area_b.T - inter
-    return np.where(union > 0, inter / union, 0.0)
+    return np.divide(inter, union, out=np.zeros_like(inter, dtype=np.float32), where=union > 0)
 
 
 def _center_dist_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
@@ -88,6 +88,7 @@ def _associate(
     frame_idx: int,
     iou_thres: float = 0.20,
     dist_ratio_thres: float = 1.2,
+    min_iou_for_dist: float = 0.0,
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
     if not tracks or not dets:
         return [], list(range(len(tracks))), list(range(len(dets)))
@@ -99,7 +100,9 @@ def _associate(
     t_widths = np.maximum(16.0, t_boxes[:, 2] - t_boxes[:, 0])
     norm_dists = dists / t_widths[:, None]
 
-    valid = (ious >= iou_thres) | (norm_dists <= dist_ratio_thres)
+    valid = (ious >= iou_thres) | (
+        (norm_dists <= dist_ratio_thres) & (ious >= min_iou_for_dist)
+    )
     # Hybrid DIoU-style cost resolves degeneracy when multiple small boxes have IoU == 0
     cost = (1.0 - ious) + 0.25 * np.minimum(norm_dists, 4.0)
     cost = np.where(valid, cost, 1e4)
@@ -355,7 +358,14 @@ class MultiTargetTracker:
                 for t in self._vehicle_tracks
                 if frame_idx - t.last_frame <= config.VEHICLE_TRACK_MAX_GAP
             ]
-            matched_v, _, unm_v = _associate(v_active, v_dets, frame_idx, iou_thres=0.3)
+            matched_v, _, unm_v = _associate(
+                v_active,
+                v_dets,
+                frame_idx,
+                iou_thres=0.35,
+                dist_ratio_thres=0.25,
+                min_iou_for_dist=0.20,
+            )
             for ti, di in matched_v:
                 v_active[ti].add(frame_idx, v_dets[di].box, 1.0)
             for di in unm_v:
@@ -447,6 +457,48 @@ class MultiTargetTracker:
         mean_ry = float(np.mean([r[1] for r in rels]))
         return best_vid, (mean_rx, mean_ry)
 
+    def _is_edge_clipped(self, vbox: list[float], margin: float = 4.0) -> bool:
+        return (
+            vbox[0] <= margin
+            or vbox[1] <= margin
+            or vbox[2] >= self.width - margin
+            or vbox[3] >= self.height - margin
+        )
+
+    @staticmethod
+    def _aspect_similar(v_ref: list[float], v_cur: list[float], max_ratio: float = 1.45) -> bool:
+        ar_ref = max(1.0, v_ref[2] - v_ref[0]) / max(1.0, v_ref[3] - v_ref[1])
+        ar_cur = max(1.0, v_cur[2] - v_cur[0]) / max(1.0, v_cur[3] - v_cur[1])
+        ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
+        return ratio <= max_ratio
+
+    @staticmethod
+    def _is_pixel_continuous(
+        f: int,
+        sorted_frames: list[int],
+        observations: dict[int, list[float]],
+    ) -> bool:
+        """True if observations[f] aligns smoothly in pixel space with immediate neighbors."""
+        idx = sorted_frames.index(f)
+        prev_f = sorted_frames[idx - 1] if idx > 0 else None
+        next_f = sorted_frames[idx + 1] if idx + 1 < len(sorted_frames) else None
+        b = observations[f]
+        cx = (b[0] + b[2]) * 0.5
+        cy = (b[1] + b[3]) * 0.5
+        pw = max(1.0, b[2] - b[0])
+        tol = max(6.0, 0.22 * pw)
+
+        if prev_f is not None and next_f is not None and (next_f - prev_f) <= 6:
+            bp = observations[prev_f]
+            bn = observations[next_f]
+            alpha = (f - prev_f) / max(1, next_f - prev_f)
+            exp_cx = (1.0 - alpha) * (bp[0] + bp[2]) * 0.5 + alpha * (bn[0] + bn[2]) * 0.5
+            exp_cy = (1.0 - alpha) * (bp[1] + bp[3]) * 0.5 + alpha * (bn[1] + bn[3]) * 0.5
+            exp_w = max(1.0, (1.0 - alpha) * (bp[2] - bp[0]) + alpha * (bn[2] - bn[0]))
+            dist = float(np.hypot(cx - exp_cx, cy - exp_cy))
+            return dist <= tol and (0.70 <= pw / exp_w <= 1.42)
+        return False
+
     def _merge_vehicle_plate_tracks(
         self,
         plate_tracks: list[_ActiveTrack],
@@ -465,6 +517,7 @@ class MultiTargetTracker:
 
         merged_out: list[tuple[_ActiveTrack, int | None]] = list(unanchored)
         for vid, items in anchored.items():
+            vframes = dense_vehicles.get(vid, {})
             items.sort(key=lambda item: min(item[0].observations))
             clusters: list[tuple[_ActiveTrack, tuple[float, float]]] = []
             for tr, rel in items:
@@ -473,11 +526,31 @@ class MultiTargetTracker:
                 for idx, (base_tr, base_rel) in enumerate(clusters):
                     base_end = max(base_tr.observations)
                     gap = tr_start - base_end
-                    if (
-                        -3 <= gap <= config.VEHICLE_ANCHOR_MAX_GAP
-                        and abs(rel[0] - base_rel[0]) <= 0.35
-                        and abs(rel[1] - base_rel[1]) <= 0.35
-                    ):
+                    if not (-3 <= gap <= config.VEHICLE_ANCHOR_MAX_GAP):
+                        continue
+                    vb_end = vframes.get(base_end)
+                    vb_start = vframes.get(tr_start)
+                    if vb_end is None or vb_start is None:
+                        continue
+                    if self._is_edge_clipped(vb_end) or self._is_edge_clipped(vb_start):
+                        continue
+                    if not self._aspect_similar(vb_end, vb_start, max_ratio=1.35):
+                        continue
+                    p_end = base_tr.observations[base_end]
+                    p_start = tr.observations[tr_start]
+                    rx_end = ((p_end[0] + p_end[2]) * 0.5 - vb_end[0]) / max(
+                        1.0, vb_end[2] - vb_end[0]
+                    )
+                    ry_end = ((p_end[1] + p_end[3]) * 0.5 - vb_end[1]) / max(
+                        1.0, vb_end[3] - vb_end[1]
+                    )
+                    rx_start = ((p_start[0] + p_start[2]) * 0.5 - vb_start[0]) / max(
+                        1.0, vb_start[2] - vb_start[0]
+                    )
+                    ry_start = ((p_start[1] + p_start[3]) * 0.5 - vb_start[1]) / max(
+                        1.0, vb_start[3] - vb_start[1]
+                    )
+                    if abs(rx_start - rx_end) <= 0.18 and abs(ry_start - ry_end) <= 0.18:
                         base_tr.observations.update(tr.observations)
                         base_tr.confs.extend(tr.confs)
                         base_tr.last_frame = max(base_tr.last_frame, tr.last_frame)
@@ -512,6 +585,10 @@ class MultiTargetTracker:
             vw = max(1.0, vbox[2] - vbox[0])
             vh = max(1.0, vbox[3] - vbox[1])
             p = observations[f]
+            rcx = ((p[0] + p[2]) * 0.5 - vbox[0]) / vw
+            rcy = ((p[1] + p[3]) * 0.5 - vbox[1]) / vh
+            if not (0.03 <= rcx <= 0.97 and 0.08 <= rcy <= 0.97):
+                continue
             rel_obs[f] = [
                 (p[0] - vbox[0]) / vw,
                 (p[1] - vbox[1]) / vh,
@@ -533,22 +610,20 @@ class MultiTargetTracker:
                 return None
             return clamped
 
-        def _is_edge_clipped(vbox: list[float], margin: float = 4.0) -> bool:
-            return (
-                vbox[0] <= margin
-                or vbox[1] <= margin
-                or vbox[2] >= self.width - margin
-                or vbox[3] >= self.height - margin
-            )
-
-        # Reject vehicle-relative outliers (Hampel) before canonical size & interpolation
+        # Reject vehicle-relative outliers (Hampel) before canonical size & interpolation,
+        # but NEVER delete observations whose own pixel trajectory is smooth (vehicle jitter!)
         interior_rels = {
-            f: r for f, r in rel_obs.items() if f in vframes and not _is_edge_clipped(vframes[f])
+            f: r
+            for f, r in rel_obs.items()
+            if f in vframes and not self._is_edge_clipped(vframes[f])
         }
         cleaned_interior = reject_relative_outliers(interior_rels)
-        dropped_outliers = set(interior_rels) - set(cleaned_interior)
-        for f in dropped_outliers:
+        cand_outliers = set(interior_rels) - set(cleaned_interior)
+        dropped_outliers: set[int] = set()
+        for f in cand_outliers:
             rel_obs.pop(f, None)
+            if not self._is_pixel_continuous(f, frames, observations):
+                dropped_outliers.add(f)
         interior_rels = cleaned_interior
 
         if len(interior_rels) >= 3:
@@ -611,7 +686,7 @@ class MultiTargetTracker:
         valid_frames = [f for f in frames if f not in dropped_outliers]
         dense: dict[int, list[float]] = {}
         for f in valid_frames:
-            if f in rel_obs and f in vframes and not _is_edge_clipped(vframes[f]):
+            if f in rel_obs and f in vframes and not self._is_edge_clipped(vframes[f]):
                 proj = _project(rel_obs[f], vframes[f])
                 dense[f] = proj if proj is not None else list(observations[f])
             else:
@@ -637,14 +712,14 @@ class MultiTargetTracker:
                 gap <= config.VEHICLE_ANCHOR_MAX_GAP
                 and f0 in rel_obs
                 and f1 in rel_obs
-                and not _is_edge_clipped(vframes[f0])
-                and not _is_edge_clipped(vframes[f1])
+                and not self._is_edge_clipped(vframes[f0])
+                and not self._is_edge_clipped(vframes[f1])
             ):
                 r0 = np.array(rel_obs[f0], dtype=np.float32)
                 r1 = np.array(rel_obs[f1], dtype=np.float32)
                 for f in range(f0 + 1, f1):
                     vbox = vframes.get(f)
-                    if vbox is None or _is_edge_clipped(vbox):
+                    if vbox is None or self._is_edge_clipped(vbox):
                         continue
                     alpha = (f - f0) / gap
                     r_interp = ((1.0 - alpha) * r0 + alpha * r1).tolist()
@@ -658,38 +733,34 @@ class MultiTargetTracker:
                     alpha = (f - f0) / gap
                     dense[f] = ((1.0 - alpha) * b0 + alpha * b1).tolist()
 
-        def _aspect_similar(
-            v_ref: list[float], v_cur: list[float], max_ratio: float = 1.45
-        ) -> bool:
-            ar_ref = max(1.0, v_ref[2] - v_ref[0]) / max(1.0, v_ref[3] - v_ref[1])
-            ar_cur = max(1.0, v_cur[2] - v_cur[0]) / max(1.0, v_cur[3] - v_cur[1])
-            ratio = max(ar_ref, ar_cur) / max(1e-6, min(ar_ref, ar_cur))
-            return ratio <= max_ratio
-
         max_ext = config.VEHICLE_ANCHOR_EXTEND_FRAMES
         limit = total_frames if max_ext <= 0 else max_ext
 
         first_f = frames[0]
-        if first_f in rel_obs and first_f in vframes and not _is_edge_clipped(vframes[first_f]):
+        if (
+            first_f in rel_obs
+            and first_f in vframes
+            and not self._is_edge_clipped(vframes[first_f])
+        ):
             v_ref = vframes[first_f]
             for step in range(1, limit + 1):
                 f = first_f - step
                 if f < 0 or f not in vframes:
                     break
-                if _is_edge_clipped(vframes[f]) or not _aspect_similar(v_ref, vframes[f]):
+                if self._is_edge_clipped(vframes[f]) or not self._aspect_similar(v_ref, vframes[f]):
                     break
                 proj = _project(rel_obs[first_f], vframes[f])
                 if proj is not None:
                     dense[f] = proj
 
         last_f = frames[-1]
-        if last_f in rel_obs and last_f in vframes and not _is_edge_clipped(vframes[last_f]):
+        if last_f in rel_obs and last_f in vframes and not self._is_edge_clipped(vframes[last_f]):
             v_ref = vframes[last_f]
             for step in range(1, limit + 1):
                 f = last_f + step
                 if (total_frames > 0 and f >= total_frames) or f not in vframes:
                     break
-                if _is_edge_clipped(vframes[f]) or not _aspect_similar(v_ref, vframes[f]):
+                if self._is_edge_clipped(vframes[f]) or not self._aspect_similar(v_ref, vframes[f]):
                     break
                 proj = _project(rel_obs[last_f], vframes[f])
                 if proj is not None:
@@ -705,13 +776,11 @@ class MultiTargetTracker:
         dense_vehicles = self._build_dense_vehicles(total_frames)
 
         for cat, pool in self._tracks_by_cat.items():
+            # ByteTrack confirmation gate: auto tracks must have >=1 high-confidence detection
             filtered_pool = [
                 tr
                 for tr in pool
-                if not (
-                    len(tr.observations) <= config.TRACK_MIN_HITS_IF_LOW_CONF
-                    and (max(tr.confs) if tr.confs else 0.0) < config.TRACK_HIGH_CONF
-                )
+                if (max(tr.confs) if tr.confs else 0.0) >= config.TRACK_HIGH_CONF
             ]
 
             if cat == "plate":
