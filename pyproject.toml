@@ -16,13 +16,12 @@ dependencies = [
 
 [project.optional-dependencies]
 cpu = ["onnxruntime>=1.19.0"]
-dml = ["onnxruntime-directml>=1.19.0"]
 cuda = ["onnxruntime-gpu>=1.19.0"]
 openvino = ["openvino>=2024.6.0"]
 
 [dependency-groups]
 dev = [
-  "httpx2[dml]>=2.16.2",
+  "httpx2>=2.16.2",
   "pytest>=8.3.0",
   "ruff>=0.8.0",
 ]
@@ -32,7 +31,6 @@ conflicts = [[
   { extra = "cpu" },
   { extra = "cuda" },
   { extra = "openvino" },
-  { extra = "dml" },
 ]]
 
 [tool.ruff]

@@ -1,4 +1,4 @@
-"""Build per-backend distribution archives (app-cpu, app-dml, app-cuda, app-openvino)."""
+"""Build per-backend distribution archives (app-cpu, app-cuda, app-openvino)."""
 
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ def build_dist(extra: str, platform_tag: str, archive_format: str = "zip") -> Pa
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build per-backend distribution package")
-    parser.add_argument("--extra", required=True, choices=["cpu", "dml", "cuda", "openvino"])
+    parser.add_argument("--extra", required=True, choices=["cpu", "cuda", "openvino"])
     parser.add_argument("--platform", default="win", choices=["win", "linux"])
     parser.add_argument("--format", default="zip", choices=["zip", "dir"])
     args = parser.parse_args()

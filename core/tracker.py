@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -129,6 +130,83 @@ def _clamp_pixel_box(box: list[float], width: int, height: int) -> list[float]:
     return [x1, y1, x2, y2]
 
 
+def _extrapolate_ends(
+    dense: dict[int, list[float]],
+    width: int,
+    height: int,
+    total_frames: int,
+    base_frames: int = config.TRACK_EXTRAPOLATE_FRAMES,
+    exit_max_frames: int = 12,
+) -> None:
+    """Extrapolate track head/tail in-place using local velocity.
+
+    Stops immediately once the box slides off-screen. When a track is actively
+    exiting (or entering) across a frame edge, extrapolates up to `exit_max_frames`
+    until the plate leaves the frame completely instead of cutting off early.
+    """
+    if base_frames <= 0:
+        return
+    frames = sorted(dense)
+    if len(frames) < 2:
+        return
+
+    edge = 4.0
+    max_steps = max(base_frames, exit_max_frames)
+
+    def _is_visible(box: list[float]) -> bool:
+        vx1 = max(0.0, box[0])
+        vy1 = max(0.0, box[1])
+        vx2 = min(float(width), box[2])
+        vy2 = min(float(height), box[3])
+        return (vx2 - vx1) >= 3.0 and (vy2 - vy1) >= 3.0
+
+    def _moving_out_at_edge(box: list[float], vel: list[float]) -> bool:
+        return (
+            (box[2] >= width - edge and vel[0] > 0.5)
+            or (box[0] <= edge and vel[2] < -0.5)
+            or (box[3] >= height - edge and vel[1] > 0.5)
+            or (box[1] <= edge and vel[3] < -0.5)
+        )
+
+    # Head extrapolation (backward in time, velocity negated)
+    head_f = frames[: min(5, len(frames))]
+    dt_h = head_f[-1] - head_f[0]
+    if 0 < dt_h <= 12:
+        b_h0 = np.array(dense[head_f[0]], dtype=np.float32)
+        b_h1 = np.array(dense[head_f[-1]], dtype=np.float32)
+        v_back = ((b_h0 - b_h1) / dt_h).tolist()
+        start_box = dense[frames[0]]
+        for step in range(1, max_steps + 1):
+            f = frames[0] - step
+            if f < 0:
+                break
+            raw_box = [start_box[i] + v_back[i] * step for i in range(4)]
+            if not _is_visible(raw_box):
+                break
+            if step > base_frames and not _moving_out_at_edge(raw_box, v_back):
+                break
+            dense[f] = _clamp_pixel_box(raw_box, width, height)
+
+    # Tail extrapolation (forward in time)
+    tail_f = frames[-min(5, len(frames)) :]
+    dt_t = tail_f[-1] - tail_f[0]
+    if 0 < dt_t <= 12:
+        b_t0 = np.array(dense[tail_f[0]], dtype=np.float32)
+        b_t1 = np.array(dense[tail_f[-1]], dtype=np.float32)
+        v_fwd = ((b_t1 - b_t0) / dt_t).tolist()
+        end_box = dense[frames[-1]]
+        for step in range(1, max_steps + 1):
+            f = frames[-1] + step
+            if total_frames > 0 and f >= total_frames:
+                break
+            raw_box = [end_box[i] + v_fwd[i] * step for i in range(4)]
+            if not _is_visible(raw_box):
+                break
+            if step > base_frames and not _moving_out_at_edge(raw_box, v_fwd):
+                break
+            dense[f] = _clamp_pixel_box(raw_box, width, height)
+
+
 def fill_and_extrapolate(
     observations: dict[int, list[float]],
     width: int,
@@ -154,33 +232,8 @@ def fill_and_extrapolate(
                 alpha = (f - f0) / gap
                 dense[f] = ((1.0 - alpha) * b0 + alpha * b1).tolist()
 
-    # Velocity-based head/tail extrapolation
-    if extrapolate_frames > 0 and len(frames) >= 2:
-        # Head velocity from first up to 4 frames
-        head_f = frames[: min(4, len(frames))]
-        dt_h = max(1, head_f[-1] - head_f[0])
-        b_h0 = np.array(observations[head_f[0]], dtype=np.float32)
-        b_h1 = np.array(observations[head_f[-1]], dtype=np.float32)
-        v_head = ((b_h1 - b_h0) / dt_h).tolist()
-        for step in range(1, extrapolate_frames + 1):
-            f = frames[0] - step
-            if f < 0:
-                break
-            box = [observations[frames[0]][i] - v_head[i] * step for i in range(4)]
-            dense[f] = _clamp_pixel_box(box, width, height)
-
-        # Tail velocity from last up to 4 frames
-        tail_f = frames[-min(4, len(frames)) :]
-        dt_t = max(1, tail_f[-1] - tail_f[0])
-        b_t0 = np.array(observations[tail_f[0]], dtype=np.float32)
-        b_t1 = np.array(observations[tail_f[-1]], dtype=np.float32)
-        v_tail = ((b_t1 - b_t0) / dt_t).tolist()
-        for step in range(1, extrapolate_frames + 1):
-            f = frames[-1] + step
-            if total_frames > 0 and f >= total_frames:
-                break
-            box = [observations[frames[-1]][i] + v_tail[i] * step for i in range(4)]
-            dense[f] = _clamp_pixel_box(box, width, height)
+    if extrapolate_frames > 0:
+        _extrapolate_ends(dense, width, height, total_frames, base_frames=extrapolate_frames)
 
     return dense
 
@@ -279,17 +332,16 @@ def interpolate_box_at_frame(
         return None
     if frame_idx < keyframes[0]["frame"] or frame_idx > keyframes[-1]["frame"]:
         return None
-    for i, kf in enumerate(keyframes):
-        if kf["frame"] == frame_idx:
-            return list(kf["box"])
-        if kf["frame"] > frame_idx:
-            prev = keyframes[i - 1]
-            gap = kf["frame"] - prev["frame"]
-            if max_gap is not None and gap > max_gap:
-                return None
-            alpha = (frame_idx - prev["frame"]) / gap
-            return [(1.0 - alpha) * prev["box"][j] + alpha * kf["box"][j] for j in range(4)]
-    return None
+    i = bisect_left(keyframes, frame_idx, key=lambda kf: kf["frame"])
+    kf = keyframes[i]
+    if kf["frame"] == frame_idx:
+        return list(kf["box"])
+    prev = keyframes[i - 1]
+    gap = kf["frame"] - prev["frame"]
+    if max_gap is not None and gap > max_gap:
+        return None
+    alpha = (frame_idx - prev["frame"]) / gap
+    return [(1.0 - alpha) * prev["box"][j] + alpha * kf["box"][j] for j in range(4)]
 
 
 class MultiTargetTracker:
@@ -456,6 +508,31 @@ class MultiTargetTracker:
         mean_rx = float(np.mean([r[0] for r in rels]))
         mean_ry = float(np.mean([r[1] for r in rels]))
         return best_vid, (mean_rx, mean_ry)
+
+    @staticmethod
+    def _vehicle_coverage(
+        tr: _ActiveTrack,
+        dense_vehicles: dict[int, dict[int, list[float]]],
+        margin: float = 4.0,
+    ) -> tuple[int, float]:
+        """Count observations whose center falls inside any tracked vehicle box."""
+        if not tr.observations or not dense_vehicles:
+            return 0, 0.0
+        hits = 0
+        for f_idx, pbox in tr.observations.items():
+            pcx = (pbox[0] + pbox[2]) * 0.5
+            pcy = (pbox[1] + pbox[3]) * 0.5
+            for vframes in dense_vehicles.values():
+                vbox = vframes.get(f_idx)
+                if vbox is None:
+                    continue
+                if (
+                    vbox[0] - margin <= pcx <= vbox[2] + margin
+                    and vbox[1] - margin <= pcy <= vbox[3] + margin
+                ):
+                    hits += 1
+                    break
+        return hits, hits / len(tr.observations)
 
     def _is_edge_clipped(self, vbox: list[float], margin: float = 4.0) -> bool:
         return (
@@ -766,6 +843,9 @@ class MultiTargetTracker:
                 if proj is not None:
                     dense[f] = proj
 
+        # Velocity-based head/tail extrapolation finishes edge exits where vehicle anchoring stops
+        _extrapolate_ends(dense, self.width, self.height, total_frames)
+
         return dense
 
     def finalize(self, total_frames: int) -> tuple[list[dict[str, Any]], bool, list[str]]:
@@ -793,15 +873,29 @@ class MultiTargetTracker:
                 if len(tr.observations) < config.TRACK_MIN_HITS:
                     continue
                 if cat == "plate":
+                    edge = 4.0
+                    max_w = max((b[2] - b[0] for b in tr.observations.values()), default=0.0)
+                    max_h = max((b[3] - b[1] for b in tr.observations.values()), default=0.0)
+                    horiz_clipped = any(
+                        b[0] <= edge or b[2] >= self.width - edge
+                        for b in tr.observations.values()
+                    )
+                    vert_clipped = any(
+                        b[1] <= edge or b[3] >= self.height - edge
+                        for b in tr.observations.values()
+                    )
+                    req_w = 6.0 if horiz_clipped else float(config.MIN_PLATE_WIDTH)
+                    req_h = 4.0 if vert_clipped else float(config.MIN_PLATE_HEIGHT)
+                    if max_w < req_w or max_h < req_h:
+                        continue
+
                     if parent_vid is None and dense_vehicles:
-                        max_w = max(
-                            (b[2] - b[0] for b in tr.observations.values()),
-                            default=0.0,
-                        )
                         if max_w < config.UNANCHORED_PLATE_MIN_WIDTH:
-                            continue
+                            veh_hits, veh_cov = self._vehicle_coverage(tr, dense_vehicles)
+                            if veh_hits < config.TRACK_MIN_HITS or veh_cov < 0.5:
+                                continue
                     kept_plate_tracks.append(tr)
-                    if max_conf < 0.30 and len(tr.observations) <= 4:
+                    if max_conf < 0.48 and len(tr.observations) <= 6:
                         review_reasons.append(
                             f"Low-confidence plate track #{tr.track_id} "
                             f"(frames={len(tr.observations)}, max_conf={max_conf:.2f})"
@@ -936,7 +1030,7 @@ class MultiTargetTracker:
                 self.width,
                 self.height,
                 total_frames,
-                max_gap=5,
+                max_gap=config.VEHICLE_TRACK_MAX_GAP,
                 extrapolate_frames=0,
             )
             keyframes = simplify_to_keyframes(dense, self.width, self.height, stride=5)

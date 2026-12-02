@@ -46,6 +46,7 @@ class CameraMotionEstimator:
         self.scale = scale
         self.max_corners = max_corners
         self._prev_gray: np.ndarray | None = None
+        self._prev_exclude_boxes: list[list[float]] | None = None
 
     def _build_mask(
         self, shape: tuple[int, int], exclude_boxes: list[list[float]] | None
@@ -74,9 +75,11 @@ class CameraMotionEstimator:
 
         if self._prev_gray is None or self._prev_gray.shape != gray.shape:
             self._prev_gray = gray
+            self._prev_exclude_boxes = [list(b) for b in exclude_boxes] if exclude_boxes else None
             return IDENTITY_AFFINE.copy()
 
-        mask = self._build_mask(self._prev_gray.shape, exclude_boxes)
+        # Features are extracted from the previous frame, so mask with previous-frame boxes.
+        mask = self._build_mask(self._prev_gray.shape, self._prev_exclude_boxes)
         pts = cv2.goodFeaturesToTrack(
             self._prev_gray,
             maxCorners=self.max_corners,
@@ -102,4 +105,5 @@ class CameraMotionEstimator:
                             affine = m_full
 
         self._prev_gray = gray
+        self._prev_exclude_boxes = [list(b) for b in exclude_boxes] if exclude_boxes else None
         return affine

@@ -163,8 +163,11 @@ def test_edge_clipped_vehicle_stops_tail_extension() -> None:
 
     tracks, _, _ = tracker.finalize(total_frames=25)
     assert len(tracks) == 1
-    # Tail extension must stop before the edge-clipped frames (f >= 15)
-    assert tracks[0]["keyframes"][-1]["frame"] < 15
+    kfs = tracks[0]["keyframes"]
+    # Plate reaches [940, 1000] at f=12 moving +15 px/f -> last visible at f=15 ([985, 1000]),
+    # off-screen by f=16, so track must stop cleanly by f=15 (never dragging to f=24).
+    assert 12 <= kfs[-1]["frame"] <= 15
+    assert kfs[-1]["box"][2] == 1.0
 
 
 def test_vehicle_tracks_deduplicated_for_overlapping_car_and_truck() -> None:
@@ -260,3 +263,112 @@ def test_merge_colinear_vehicle_fragments_unions_split_plate() -> None:
     assert len(merged) == 2
     split_union = next(b for b, _, _ in merged if b[0] > 900.0)
     assert split_union == [1012.0, 998.0, 1060.0, 1012.0]
+
+
+def test_quality_filter_keeps_edge_clipped_exiting_plate() -> None:
+    """Exiting plates clipped by left/right frame edges should not be dropped early."""
+    frame = np.zeros((200, 400, 3), dtype=np.uint8)
+    # Sharp checkerboard across the frame
+    frame[::2, ::2] = 255
+
+    dets = [
+        # Right-edge exiting plate: w=12 (<18), aspect=12/20=0.6 (<0.85) -> KEEP
+        Detection("plate", [388.0, 80.0, 400.0, 100.0], 0.65),
+        # Left-edge exiting plate: w=16, h=40, aspect=0.4 (<0.85) -> KEEP
+        Detection("plate", [0.0, 80.0, 16.0, 120.0], 0.70),
+        # Interior tiny/narrow box of same size -> REJECT
+        Detection("plate", [180.0, 80.0, 192.0, 100.0], 0.75),
+    ]
+    kept = filter_detections(frame, dets)
+    assert len(kept) == 2
+    assert all(d.box[0] <= 4.0 or d.box[2] >= 396.0 for d in kept)
+
+
+def test_vehicle_anchored_extrapolates_exiting_plate_to_frame_edge() -> None:
+    """Vehicle-anchored tracks should extrapolate exiting plates until they leave the frame."""
+    tracker = MultiTargetTracker(width=1080, height=1920)
+    # Car & plate move right at +8 px/frame and exit right edge around f=23..26
+    for f in range(21):
+        px1 = 900.0 + f * 8.0  # f=20 -> x1=1060, x2=1080 (20px still visible)
+        px2 = min(1080.0, px1 + 60.0)
+        vx1 = px1 - 60.0
+        vx2 = min(1080.0, px1 + 140.0)
+        tracker.update(
+            f,
+            [Detection("plate", [px1, 1000.0, px2, 1020.0], 0.78)],
+            vehicles=[[vx1, 920.0, vx2, 1060.0]],
+        )
+
+    tracks, _, _ = tracker.finalize(total_frames=60)
+    assert len(tracks) == 1
+    kfs = tracks[0]["keyframes"]
+    # At f=20 x1=1060 (+8 px/f): f=21 (1068), f=22 (1076, 4px left), f=23 (1084 -> off-screen)
+    assert kfs[-1]["frame"] == 22
+    assert kfs[-1]["box"][2] == 1.0
+
+
+def test_plate_survives_fragmented_vehicle_tracks() -> None:
+    """Regression test for IMG_0624 v25: small plate spanning fragmented vehicle IDs is kept."""
+    tracker = MultiTargetTracker(width=1080, height=1920)
+    # Plate observed on 3 segments of 8 frames each (total 24 obs), separated by 11-frame gaps
+    # (<= TRACK_MAX_GAP=15 keeps 1 plate track; > VEHICLE_TRACK_MAX_GAP=10 splits into 3 vehicles)
+    obs_frames = list(range(0, 8)) + list(range(19, 27)) + list(range(38, 46))
+    for f in obs_frames:
+        pbox = [500.0, 980.0, 530.0, 992.0]
+        vbox = [480.0, 900.0, 550.0, 1020.0]
+        tracker.update(f, [Detection("plate", pbox, 0.72)], vehicles=[vbox])
+
+    # Confirm 3 separate vehicle tracks were created (each has only 8/24 = 33% < 50% votes)
+    tracks, _, _ = tracker.finalize(total_frames=50)
+    assert len(tracker.get_vehicle_tracks(total_frames=50)) == 3
+    assert len(tracks) == 1
+    assert tracks[0]["keyframes"][0]["frame"] <= 0
+    assert tracks[0]["keyframes"][-1]["frame"] >= 45
+
+
+def test_small_background_plate_outside_vehicles_still_dropped() -> None:
+    """Small plate detections outside all vehicle boxes should still be filtered out."""
+    tracker = MultiTargetTracker(width=1080, height=1920)
+    for f in range(15):
+        vbox = [100.0, 900.0, 260.0, 1040.0]
+        # Small false-positive plate far away from the vehicle (w=30 < 80)
+        pbox = [700.0, 400.0, 730.0, 412.0]
+        tracker.update(f, [Detection("plate", pbox, 0.75)], vehicles=[vbox])
+
+    tracks, _, _ = tracker.finalize(total_frames=15)
+    assert tracks == []
+
+
+def test_hysteresis_keeps_small_early_frames_when_track_grows() -> None:
+    """Early 15x5 px detections survive if the track later reaches >= 18x6 px."""
+    frame = np.zeros((1920, 1080, 3), dtype=np.uint8)
+    frame[::2, ::2] = 255
+    tracker = MultiTargetTracker(width=1080, height=1920)
+
+    for f in range(12):
+        # Frames 0..3: 15x5 px (< 18x6, >= 14x4); frames 4..11: grows to 26x9 px
+        w, h = (15.0, 5.0) if f < 4 else (26.0, 9.0)
+        x = 500.0 + f * 3.0
+        dets = filter_detections(frame, [Detection("plate", [x, 950.0, x + w, 950.0 + h], 0.65)])
+        assert len(dets) == 1
+        tracker.update(f, dets, vehicles=[[x - 30.0, 890.0, x + 60.0, 1010.0]])
+
+    tracks, _, _ = tracker.finalize(total_frames=20)
+    assert len(tracks) == 1
+    assert tracks[0]["keyframes"][0]["frame"] == 0
+
+
+def test_hysteresis_drops_track_never_reaching_peak_size() -> None:
+    """A track that stays at 15x5 px (< 18x6 px) for its entire life is dropped in finalize()."""
+    frame = np.zeros((1920, 1080, 3), dtype=np.uint8)
+    frame[::2, ::2] = 255
+    tracker = MultiTargetTracker(width=1080, height=1920)
+
+    for f in range(10):
+        x = 500.0 + f * 2.0
+        dets = filter_detections(frame, [Detection("plate", [x, 950.0, x + 15.0, 955.0], 0.75)])
+        assert len(dets) == 1
+        tracker.update(f, dets, vehicles=[[x - 30.0, 890.0, x + 60.0, 1010.0]])
+
+    tracks, _, _ = tracker.finalize(total_frames=20)
+    assert tracks == []

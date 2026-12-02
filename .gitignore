@@ -4,3 +4,4 @@ models/*.onnx
 dist/
 __pycache__/
 *.pyc
+*.blob

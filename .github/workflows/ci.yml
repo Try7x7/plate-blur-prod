@@ -40,7 +40,7 @@ jobs:
       - name: Verify mutually exclusive extras are rejected
         shell: bash
         run: |
-          if uv sync --extra cpu --extra dml; then
+          if uv sync --extra cpu --extra openvino; then
             echo "ERROR: conflicting extras should be rejected"
             exit 1
           fi
@@ -83,9 +83,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            extra: dml
-            expected_ep: DmlExecutionProvider
           - os: windows-latest
             extra: openvino
             expected_ep: OpenVINOExecutionProvider

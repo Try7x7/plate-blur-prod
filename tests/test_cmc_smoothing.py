@@ -26,10 +26,11 @@ def test_cmc_estimates_camera_translation_ignoring_moving_foreground() -> None:
     f2 = cv2.warpAffine(bg, shift_m, (400, 400))
 
     cmc = CameraMotionEstimator(scale=0.5)
-    m0 = cmc.estimate(f1)
+    fg = [[150.0, 150.0, 250.0, 250.0]]
+    m0 = cmc.estimate(f1, exclude_boxes=fg)
     assert np.allclose(m0, np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float32))
 
-    m1 = cmc.estimate(f2, exclude_boxes=[[150.0, 150.0, 250.0, 250.0]])
+    m1 = cmc.estimate(f2, exclude_boxes=fg)
     assert abs(float(m1[0, 2]) - 20.0) < 2.0
     assert abs(float(m1[1, 2]) - (-12.0)) < 2.0
 

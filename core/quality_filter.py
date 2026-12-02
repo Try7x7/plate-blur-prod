@@ -28,24 +28,77 @@ def compute_laplacian_var(frame: np.ndarray, box: list[float]) -> float:
 def filter_detections(
     frame: np.ndarray,
     detections: list[Detection],
-    min_width: int = config.MIN_PLATE_WIDTH,
-    min_height: int = config.MIN_PLATE_HEIGHT,
+    min_width: int = config.MIN_PLATE_CANDIDATE_WIDTH,
+    min_height: int = config.MIN_PLATE_CANDIDATE_HEIGHT,
     min_aspect: float = config.MIN_PLATE_ASPECT,
     max_aspect: float = config.MAX_PLATE_ASPECT,
     min_laplacian_var: float = config.MIN_LAPLACIAN_VAR,
 ) -> list[Detection]:
-    """Filter out tiny, malformed aspect-ratio, or motion-blurred plate detections."""
+    """Filter out tiny, malformed aspect-ratio, or motion-blurred plate detections.
+
+    Plates clipped by the frame edges are allowed smaller width/height and aspect
+    ratios so exiting/entering plates are tracked all the way off-screen.
+    """
+    h, w = frame.shape[:2]
+    edge_margin = 4.0
     kept: list[Detection] = []
     for det in detections:
         if det.category == "plate":
-            bw = det.box[2] - det.box[0]
-            bh = det.box[3] - det.box[1]
-            if bw < min_width or bh < min_height:
+            x1, y1, x2, y2 = det.box
+            bw = x2 - x1
+            bh = y2 - y1
+            horiz_clipped = x1 <= edge_margin or x2 >= (w - edge_margin)
+            vert_clipped = y1 <= edge_margin or y2 >= (h - edge_margin)
+            eff_min_w = min(min_width, 6) if horiz_clipped else min_width
+            eff_min_h = min(min_height, 4) if vert_clipped else min_height
+            eff_min_aspect = min(min_aspect, 0.25) if horiz_clipped else min_aspect
+            eff_max_aspect = max(max_aspect, 12.0) if vert_clipped else max_aspect
+            if bw < eff_min_w or bh < eff_min_h:
                 continue
             aspect = bw / max(1e-6, bh)
-            if aspect < min_aspect or aspect > max_aspect:
+            if aspect < eff_min_aspect or aspect > eff_max_aspect:
                 continue
             if compute_laplacian_var(frame, det.box) < min_laplacian_var:
                 continue
         kept.append(det)
+
+    # Suppress sub-threshold (< 18x6) fragments when a full-size (>= 18x6) plate already covers them
+    if len(kept) > 1:
+        full_plates = [
+            (i, d)
+            for i, d in enumerate(kept)
+            if d.category == "plate"
+            and (d.box[2] - d.box[0]) >= config.MIN_PLATE_WIDTH
+            and (d.box[3] - d.box[1]) >= config.MIN_PLATE_HEIGHT
+        ]
+        if full_plates:
+            drop_indices: set[int] = set()
+            boost_conf: dict[int, float] = {}
+            for i, d in enumerate(kept):
+                if d.category != "plate":
+                    continue
+                bw = d.box[2] - d.box[0]
+                bh = d.box[3] - d.box[1]
+                if bw >= config.MIN_PLATE_WIDTH and bh >= config.MIN_PLATE_HEIGHT:
+                    continue
+                cx = (d.box[0] + d.box[2]) * 0.5
+                cy = (d.box[1] + d.box[3]) * 0.5
+                for fi, fd in full_plates:
+                    if (
+                        fd.box[0] <= cx <= fd.box[2]
+                        and fd.box[1] - 4.0 <= cy <= fd.box[3] + 4.0
+                    ):
+                        drop_indices.add(i)
+                        if d.conf > boost_conf.get(fi, fd.conf):
+                            boost_conf[fi] = d.conf
+                        break
+            if drop_indices:
+                kept = [
+                    Detection(d.category, d.box, boost_conf[i], d.source)
+                    if i in boost_conf
+                    else d
+                    for i, d in enumerate(kept)
+                    if i not in drop_indices
+                ]
+
     return kept
