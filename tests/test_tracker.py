@@ -199,9 +199,7 @@ def test_adjacent_vehicles_never_domino_swap_ids() -> None:
     tracker.finalize(total_frames=15)
     vtracks = tracker.get_vehicle_tracks(total_frames=15)
     # Find vehicle track that started on the Audi [340..530]
-    audi_vt = next(
-        vt for vt in vtracks if abs(vt["keyframes"][0]["box"][0] * 1080.0 - 340.0) < 5.0
-    )
+    audi_vt = next(vt for vt in vtracks if abs(vt["keyframes"][0]["box"][0] * 1080.0 - 340.0) < 5.0)
     end_x1 = audi_vt["keyframes"][-1]["box"][0] * 1080.0
     # Must remain on Audi (~340), NOT jump +210px onto the van (~550)
     assert abs(end_x1 - 340.0) < 10.0
@@ -372,3 +370,86 @@ def test_hysteresis_drops_track_never_reaching_peak_size() -> None:
 
     tracks, _, _ = tracker.finalize(total_frames=20)
     assert tracks == []
+
+
+def test_quality_filter_rejects_oversized_building_and_gantry_boxes() -> None:
+    """Regression test for IMG_0719 #13 & IMG_0804 #2: giant boxes (>0.22W / >0.08H) are dropped."""
+    frame = np.zeros((1920, 1080, 3), dtype=np.uint8)
+    frame[::2, ::2] = 255
+
+    dets = [
+        # IMG_0719 #13 style building facade: 312x272 px (> 237.6x153.6) -> REJECT
+        Detection("plate", [450.0, 780.0, 762.0, 1052.0], 0.46),
+        # IMG_0804 #2 style traffic gantry: 440x255 px -> REJECT
+        Detection("plate", [230.0, 720.0, 670.0, 975.0], 0.69),
+        # Normal close-up real plate: 165x55 px -> KEEP
+        Detection("plate", [400.0, 950.0, 565.0, 1005.0], 0.82),
+    ]
+    kept = filter_detections(frame, dets)
+    assert len(kept) == 1
+    assert kept[0].box == [400.0, 950.0, 565.0, 1005.0]
+
+
+def test_corroborated_flip_rejects_isolated_background_hallucinations() -> None:
+    """Flip-TTA boxes outside vehicles with no positive overlap are rejected."""
+    from core.detectors.plate_detector import PlateDetector
+
+    vehs = [[800.0, 900.0, 980.0, 1050.0]]
+    pos = [[400.0, 950.0, 480.0, 975.0]]
+
+    # 1. Isolated background flip box far from vehicles and positive boxes -> False
+    assert PlateDetector._is_corroborated_flip([230.0, 720.0, 670.0, 975.0], vehs, pos) is False
+    # 2. Flip box inside a detected vehicle -> True
+    assert PlateDetector._is_corroborated_flip([860.0, 990.0, 910.0, 1005.0], vehs, pos) is True
+    # 3. Flip box overlapping a positive full-frame detection -> True
+    assert PlateDetector._is_corroborated_flip([405.0, 952.0, 482.0, 976.0], [], pos) is True
+
+
+def test_plate_detector_defaults_to_crop_only_and_supports_full_frame_flag(monkeypatch) -> None:
+    """By default PlateDetector runs plate inference only on vehicle crops (0 calls if no cars)."""
+    import core.detectors.plate_detector as pd_mod
+    from core.detectors.plate_detector import PlateDetector
+
+    class _DummySession:
+        def get_inputs(self):
+            return [type("In", (), {"name": "images"})()]
+
+    monkeypatch.setattr(pd_mod, "create_session", lambda *_a, **_kw: _DummySession())
+
+    det = PlateDetector()  # default: high_precision=True, full_frame=False, flip_tta=False
+    plate_calls: list[tuple[int, int]] = []
+    fake_vehicles: list[list[float]] = []
+
+    monkeypatch.setattr(det, "_detect_vehicles", lambda _f: list(fake_vehicles))
+    monkeypatch.setattr(
+        det,
+        "_run_plate",
+        lambda img: plate_calls.append(img.shape[:2]) or [(0.8, [10.0, 50.0, 50.0, 62.0])],
+    )
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    # 1. Empty street (0 vehicles) -> 0 plate model runs, 0 background false positives
+    ctx0: dict = {}
+    assert det.detect(frame, ctx0) == []
+    assert len(plate_calls) == 0
+
+    # 2. Frame with 2 vehicles -> exactly 2 crop runs (no full, no flip)
+    fake_vehicles = [[200.0, 400.0, 400.0, 600.0], [700.0, 420.0, 900.0, 620.0]]
+    ctx2: dict = {}
+    out = det.detect(frame, ctx2)
+    assert len(plate_calls) == 2
+    assert len(out) == 2
+    assert all(d.source == "crop" for d in out)
+
+    # 3. Explicit full_frame=True adds 1 full-frame pass
+    plate_calls.clear()
+    det_ff = PlateDetector(full_frame=True)
+    monkeypatch.setattr(det_ff, "_detect_vehicles", lambda _f: list(fake_vehicles))
+    monkeypatch.setattr(
+        det_ff,
+        "_run_plate",
+        lambda img: plate_calls.append(img.shape[:2]) or [],
+    )
+    det_ff.detect(frame, {})
+    assert len(plate_calls) == 3

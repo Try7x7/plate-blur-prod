@@ -101,9 +101,7 @@ def _associate(
     t_widths = np.maximum(16.0, t_boxes[:, 2] - t_boxes[:, 0])
     norm_dists = dists / t_widths[:, None]
 
-    valid = (ious >= iou_thres) | (
-        (norm_dists <= dist_ratio_thres) & (ious >= min_iou_for_dist)
-    )
+    valid = (ious >= iou_thres) | ((norm_dists <= dist_ratio_thres) & (ious >= min_iou_for_dist))
     # Hybrid DIoU-style cost resolves degeneracy when multiple small boxes have IoU == 0
     cost = (1.0 - ious) + 0.25 * np.minimum(norm_dists, 4.0)
     cost = np.where(valid, cost, 1e4)
@@ -858,9 +856,7 @@ class MultiTargetTracker:
         for cat, pool in self._tracks_by_cat.items():
             # ByteTrack confirmation gate: auto tracks must have >=1 high-confidence detection
             filtered_pool = [
-                tr
-                for tr in pool
-                if (max(tr.confs) if tr.confs else 0.0) >= config.TRACK_HIGH_CONF
+                tr for tr in pool if (max(tr.confs) if tr.confs else 0.0) >= config.TRACK_HIGH_CONF
             ]
 
             if cat == "plate":
@@ -877,12 +873,10 @@ class MultiTargetTracker:
                     max_w = max((b[2] - b[0] for b in tr.observations.values()), default=0.0)
                     max_h = max((b[3] - b[1] for b in tr.observations.values()), default=0.0)
                     horiz_clipped = any(
-                        b[0] <= edge or b[2] >= self.width - edge
-                        for b in tr.observations.values()
+                        b[0] <= edge or b[2] >= self.width - edge for b in tr.observations.values()
                     )
                     vert_clipped = any(
-                        b[1] <= edge or b[3] >= self.height - edge
-                        for b in tr.observations.values()
+                        b[1] <= edge or b[3] >= self.height - edge for b in tr.observations.values()
                     )
                     req_w = 6.0 if horiz_clipped else float(config.MIN_PLATE_WIDTH)
                     req_h = 4.0 if vert_clipped else float(config.MIN_PLATE_HEIGHT)

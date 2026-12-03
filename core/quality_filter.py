@@ -30,16 +30,20 @@ def filter_detections(
     detections: list[Detection],
     min_width: int = config.MIN_PLATE_CANDIDATE_WIDTH,
     min_height: int = config.MIN_PLATE_CANDIDATE_HEIGHT,
+    max_width_ratio: float = config.MAX_PLATE_WIDTH_RATIO,
+    max_height_ratio: float = config.MAX_PLATE_HEIGHT_RATIO,
     min_aspect: float = config.MIN_PLATE_ASPECT,
     max_aspect: float = config.MAX_PLATE_ASPECT,
     min_laplacian_var: float = config.MIN_LAPLACIAN_VAR,
 ) -> list[Detection]:
-    """Filter out tiny, malformed aspect-ratio, or motion-blurred plate detections.
+    """Filter out tiny, oversized, malformed aspect-ratio, or motion-blurred plate detections.
 
     Plates clipped by the frame edges are allowed smaller width/height and aspect
     ratios so exiting/entering plates are tracked all the way off-screen.
     """
     h, w = frame.shape[:2]
+    max_w = max(120.0, w * max_width_ratio)
+    max_h = max(60.0, h * max_height_ratio)
     edge_margin = 4.0
     kept: list[Detection] = []
     for det in detections:
@@ -47,6 +51,8 @@ def filter_detections(
             x1, y1, x2, y2 = det.box
             bw = x2 - x1
             bh = y2 - y1
+            if bw > max_w or bh > max_h:
+                continue
             horiz_clipped = x1 <= edge_margin or x2 >= (w - edge_margin)
             vert_clipped = y1 <= edge_margin or y2 >= (h - edge_margin)
             eff_min_w = min(min_width, 6) if horiz_clipped else min_width
@@ -84,19 +90,14 @@ def filter_detections(
                 cx = (d.box[0] + d.box[2]) * 0.5
                 cy = (d.box[1] + d.box[3]) * 0.5
                 for fi, fd in full_plates:
-                    if (
-                        fd.box[0] <= cx <= fd.box[2]
-                        and fd.box[1] - 4.0 <= cy <= fd.box[3] + 4.0
-                    ):
+                    if fd.box[0] <= cx <= fd.box[2] and fd.box[1] - 4.0 <= cy <= fd.box[3] + 4.0:
                         drop_indices.add(i)
                         if d.conf > boost_conf.get(fi, fd.conf):
                             boost_conf[fi] = d.conf
                         break
             if drop_indices:
                 kept = [
-                    Detection(d.category, d.box, boost_conf[i], d.source)
-                    if i in boost_conf
-                    else d
+                    Detection(d.category, d.box, boost_conf[i], d.source) if i in boost_conf else d
                     for i, d in enumerate(kept)
                     if i not in drop_indices
                 ]

@@ -278,11 +278,14 @@ class PlateDetector(BaseDetector):
         plate_model: Path = config.PLATE_MODEL,
         vehicle_model: Path = config.YOLO_VEHICLE_MODEL,
         high_precision: bool = config.HIGH_PRECISION_MODE,
+        full_frame: bool = config.ENABLE_FULL_FRAME,
         flip_tta: bool = config.ENABLE_FLIP_TTA,
         plate_conf: float = config.PLATE_CONF_THRES,
         plate_iou: float = config.PLATE_IOU_THRES,
     ) -> None:
         self.high_precision = high_precision
+        # Always run full-frame if vehicle-crop mode is disabled
+        self.full_frame = full_frame or (not high_precision)
         self.flip_tta = flip_tta
         self.plate_conf = plate_conf
         self.plate_iou = plate_iou
@@ -351,15 +354,21 @@ class PlateDetector(BaseDetector):
                         (conf, [box[0] + cx1, box[1] + cy1, box[2] + cx1, box[3] + cy1], "crop")
                     )
 
-        # 2. Full-frame pass
-        for conf, box in self._run_plate(frame):
-            candidates.append((conf, box, "full"))
+        # 2. Optional full-frame pass (disabled by default when vehicle-crop mode is active)
+        if self.full_frame or self.vehicle_sess is None:
+            for conf, box in self._run_plate(frame):
+                candidates.append((conf, box, "full"))
 
         # 3. Optional horizontal flip TTA on full frame
+        # Keep flip detections only when inside a detected vehicle or corroborated by crop/full
         if self.flip_tta:
+            pos_boxes = [b for _, b, _ in candidates]
+            vehs = context.get("vehicles") or []
             flipped = cv2.flip(frame, 1)
             for conf, box in self._run_plate(flipped):
-                candidates.append((conf, [w - box[2], box[1], w - box[0], box[3]], "flip"))
+                fbox = [w - box[2], box[1], w - box[0], box[3]]
+                if self._is_corroborated_flip(fbox, vehs, pos_boxes):
+                    candidates.append((conf, fbox, "flip"))
 
         if not candidates:
             context["raw_plates"] = []
@@ -390,6 +399,33 @@ class PlateDetector(BaseDetector):
                 )
             )
         return results
+
+    @staticmethod
+    def _is_corroborated_flip(
+        fbox: list[float],
+        vehicles: list[list[float]],
+        pos_boxes: list[list[float]],
+        min_iou: float = 0.20,
+    ) -> bool:
+        """Accept flip-TTA box only if inside a vehicle box or overlapping a crop/full box."""
+        cx = (fbox[0] + fbox[2]) * 0.5
+        cy = (fbox[1] + fbox[3]) * 0.5
+        for v in vehicles:
+            if v[0] <= cx <= v[2] and v[1] <= cy <= v[3]:
+                return True
+        fa = max(1e-6, (fbox[2] - fbox[0]) * (fbox[3] - fbox[1]))
+        for pb in pos_boxes:
+            xx1 = max(fbox[0], pb[0])
+            yy1 = max(fbox[1], pb[1])
+            xx2 = min(fbox[2], pb[2])
+            yy2 = min(fbox[3], pb[3])
+            inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+            if inter <= 0.0:
+                continue
+            pa = max(1e-6, (pb[2] - pb[0]) * (pb[3] - pb[1]))
+            if inter / (fa + pa - inter) >= min_iou:
+                return True
+        return False
 
     @staticmethod
     def _is_invalid_in_vehicle(box: list[float], vehicles: list[list[float]]) -> bool:

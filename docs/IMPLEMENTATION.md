@@ -40,11 +40,11 @@ flowchart LR
 
 ## 3. 多路检测与框融合 (`core/detectors/plate_detector.py`)
 
-### 3.1 三路检测候选生成
-对每一帧解码图像，在高精度模式（`HIGH_PRECISION_MODE = True`）下执行三路推理，入场置信度统一为 `PLATE_CONF_THRES = 0.25`：
-1. **车辆裁剪放大（`source="crop"`）**：对每个检出的车辆框向四周外扩 `8%`（`VEHICLE_CROP_PAD = 0.08`），裁剪后送入车牌模型，大幅提升远景小车牌像素分辨率；过滤面积超过裁剪区域 `20%`（`VEHICLE_MAX_PLATE_AREA_RATIO = 0.20`）的异常大框。
-2. **全图推理（`source="full"`）**：补充未被车辆模型检出的漏网车辆或近景大车牌。
-3. **水平翻转 TTA（`source="flip"`，`ENABLE_FLIP_TTA = True`）**：对全图水平翻转后推理并映射回原坐标，提高倾斜/反光车牌召回率。
+### 3.1 车辆裁剪优先检测与可选全图补充
+对每一帧解码图像，默认采用 **纯车辆裁剪检测（Crop-Only，`HIGH_PRECISION_MODE = True`、`ENABLE_FULL_FRAME = False`、`ENABLE_FLIP_TTA = False`）**，入场置信度统一为 `PLATE_CONF_THRES = 0.25`：
+1. **车辆裁剪放大（默认主路径，`source="crop"`）**：先通过 `yolo11s.onnx` 检出车辆框；若当前帧无车辆则直接跳过车牌模型推理（0 次推理，彻底消除空街背景误检）。对每个检出的车辆框向四周外扩 `8%`（`VEHICLE_CROP_PAD = 0.08`），裁剪放大后送入车牌模型；过滤面积超过裁剪区域 `20%`（`VEHICLE_MAX_PLATE_AREA_RATIO = 0.20`）的异常大框。
+2. **可选全图推理（`source="full"`，`--full-frame` 或 `--no-high-precision` 时启用）**：按需补充无整车框的特写镜头。
+3. **可选水平翻转 TTA（`source="flip"`，`--flip-tta` 时启用）**：仅保留中心落在已检出车辆框内或与正向 `crop`/`full` 重叠（`IoU ≥ 0.20`）的框，丢弃车外孤立镜像幻觉。
 
 所有三路原始候选在融合前会被写入 `context["raw_plates"]`，最终落盘为 `*.raw_detections.json` 供 Web 编辑器调试叠加查看。
 
@@ -72,7 +72,7 @@ flowchart LR
 为兼顾远景车牌尽早入轨与抑制小尺寸误检，尺寸过滤采用**滞后双阈值（Hysteresis）**机制：
 
 1. **单帧软准入（`filter_detections`）**：
-   - 默认单帧下限为 `MIN_PLATE_CANDIDATE_WIDTH = 14 px`、`MIN_PLATE_CANDIDATE_HEIGHT = 4 px`，允许刚出现或远景阶段的车牌进入追踪器参与关联。
+   - 默认单帧下限为 `MIN_PLATE_CANDIDATE_WIDTH = 14 px`、`MIN_PLATE_CANDIDATE_HEIGHT = 4 px`，允许刚出现或远景阶段的车牌进入追踪器参与关联；单帧上限为 `MAX_PLATE_WIDTH_RATIO = 0.22`（画面宽 22%）、`MAX_PLATE_HEIGHT_RATIO = 0.08`（画面高 8%），拦截建筑外墙、灯杆等巨型背景误检。
    - 宽高比范围 `[0.85, 7.0]`。
    - **画面边缘豁免**：距左右/上下边缘 `≤ 4 px` 的裁剪框，最小尺寸放宽至 `6×4 px`，宽高比放宽至 `[0.25, 12.0]`，确保车牌完全滑出画面前持续追踪。
    - **清晰度过滤**：对原始未外扩 ROI 灰度图计算 `cv2.Laplacian(..., cv2.CV_64F).var()`，要求 `≥ 60.0`（`MIN_LAPLACIAN_VAR`），剔除严重运动模糊或纯色误检。

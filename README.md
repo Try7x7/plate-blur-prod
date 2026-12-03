@@ -7,7 +7,7 @@ Lightweight, cross-platform multi-target video blurring pipeline (`plate`, and e
 ## Key Features
 
 - **Decoupled Two-Pass Pipeline**:
-  - **Pass 1 (`python -m core.pass1_detect`)**: Constant-FPS decoding via `ffmpeg`, vehicle + plate detection (vehicle-crop zoom-in + full-frame + optional horizontal-flip TTA), WBF/fragment box fusion, hysteresis quality filtering, BoT-SORT sparse optical-flow CMC, pure NumPy+SciPy ByteTrack with vehicle-anchored bridging, zero-phase log-space smoothing, 4D RDP keyframe simplification, and atomic `tracks.json` (v2) + `raw_detections.json` output.
+  - **Pass 1 (`python -m core.pass1_detect`)**: Constant-FPS decoding via `ffmpeg`, vehicle + zoomed-crop plate detection (with optional `--full-frame` & `--flip-tta`), WBF/fragment box fusion, hysteresis quality filtering, BoT-SORT sparse optical-flow CMC, pure NumPy+SciPy ByteTrack with vehicle-anchored bridging, zero-phase log-space smoothing, 4D RDP keyframe simplification, and atomic `tracks.json` (v2) + `raw_detections.json` output.
   - **Pass 2 (`python -m core.pass2_render`)**: Zero ML/ONNX imports — reads `tracks.json`, interpolates boxes per frame, applies Gaussian or pixelate blur with configurable padding, and atomically encodes MP4 with blur metadata tags.
 - **Web Keyframe Editor (`web/server.py`)**: FastAPI backend + `<video>` / `<canvas>` editor with frame-exact `/frame?idx=N` stepping, raw detection & vehicle debug overlays, disk-persisted serial job queue, and Windows sleep/wake watchdog.
 - **Single Codebase, Mutually Exclusive Hardware Builds**:
@@ -96,7 +96,7 @@ python -m core.pass1_detect \
   --tracks workspace/tracks/sample.tracks.json \
   --targets plate
 
-# Optional flags: --no-high-precision, --no-flip-tta
+# Optional flags: --full-frame, --flip-tta, --no-high-precision
 
 # Pass 2: Render blurred video from tracks.json
 python -m core.pass2_render \

@@ -24,12 +24,21 @@ from core.video_io import close_proc_safely, drain_stream, probe_video, start_re
 
 
 def _build_detectors(
-    targets: list[str], high_precision: bool, flip_tta: bool
+    targets: list[str],
+    high_precision: bool,
+    full_frame: bool,
+    flip_tta: bool,
 ) -> list[BaseDetector]:
     detectors: list[BaseDetector] = []
     for t in targets:
         if t == "plate":
-            detectors.append(PlateDetector(high_precision=high_precision, flip_tta=flip_tta))
+            detectors.append(
+                PlateDetector(
+                    high_precision=high_precision,
+                    full_frame=full_frame,
+                    flip_tta=flip_tta,
+                )
+            )
         elif t == "face":
             detectors.append(FaceDetector())
         elif t == "sign":
@@ -43,12 +52,18 @@ def run_pass1(
     input_path: Path,
     tracks_path: Path,
     targets: list[str],
-    high_precision: bool = True,
-    flip_tta: bool = True,
+    high_precision: bool = config.HIGH_PRECISION_MODE,
+    full_frame: bool = config.ENABLE_FULL_FRAME,
+    flip_tta: bool = config.ENABLE_FLIP_TTA,
 ) -> dict[str, Any]:
     """Run Pass 1 detection & tracking and atomically save tracks.json."""
     info = probe_video(input_path)
-    detectors = _build_detectors(targets, high_precision=high_precision, flip_tta=flip_tta)
+    detectors = _build_detectors(
+        targets,
+        high_precision=high_precision,
+        full_frame=full_frame,
+        flip_tta=flip_tta,
+    )
     tracker = MultiTargetTracker(width=info.width, height=info.height)
     cmc = CameraMotionEstimator(scale=config.CMC_SCALE) if config.ENABLE_CMC else None
 
@@ -153,8 +168,22 @@ def main() -> int:
     parser.add_argument("--tracks", required=True, type=Path)
     parser.add_argument("--targets", default="plate", help="Comma-separated targets")
     parser.add_argument("--no-high-precision", action="store_true")
-    parser.add_argument("--no-flip-tta", action="store_true")
+    parser.add_argument(
+        "--full-frame",
+        action="store_true",
+        help="Also run full-frame plate detection alongside vehicle crops",
+    )
+    parser.add_argument(
+        "--flip-tta",
+        action="store_true",
+        help="Enable horizontal-flip TTA on full frame",
+    )
+    parser.add_argument("--no-flip-tta", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    high_prec = not args.no_high_precision
+    full_frame = args.full_frame or config.ENABLE_FULL_FRAME or (not high_prec)
+    flip_tta = (args.flip_tta or config.ENABLE_FLIP_TTA) and (not args.no_flip_tta)
 
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     with prevent_sleep():
@@ -162,8 +191,9 @@ def main() -> int:
             input_path=args.input,
             tracks_path=args.tracks,
             targets=targets,
-            high_precision=not args.no_high_precision,
-            flip_tta=not args.no_flip_tta,
+            high_precision=high_prec,
+            full_frame=full_frame,
+            flip_tta=flip_tta,
         )
     summary = {
         "status": "ok",

@@ -3,156 +3,109 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VideoBlur Studio — 素材管理</title>
-  <style>
-    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --warn:#f59e0b; --ok:#22c55e; }
-    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
-    header { display:flex; align-items:center; justify-content:space-between; padding:16px 24px; border-bottom:1px solid var(--border); background:#0b1120; }
-    h1 { margin:0; font-size:18px; font-weight:600; }
-    main { max-width:1100px; margin:24px auto; padding:0 16px; }
-    .toolbar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
-    button, .btn { background:#334155; color:var(--text); border:1px solid #475569; padding:7px 14px; border-radius:6px; cursor:pointer; font-size:13px; text-decoration:none; display:inline-block; }
-    button:hover, .btn:hover { background:#475569; }
-    button.primary { background:#0284c7; border-color:#0ea5e9; }
-    button.active { background:var(--accent); color:#0f172a; font-weight:600; border-color:var(--accent); }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; gap:16px; }
-    .card.review { border-left:4px solid var(--warn); }
-    .card.blurred { border-left:4px solid var(--ok); }
-    .meta { font-size:12px; color:var(--muted); margin-top:4px; }
-    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; margin-left:8px; }
-    .badge.warn { background:rgba(245,158,11,.2); color:#fbbf24; }
-    .badge.ok { background:rgba(34,197,94,.2); color:#4ade80; }
-    .actions { display:flex; gap:8px; flex-wrap:wrap; }
-    #jobsBox { margin-bottom:16px; font-size:12px; color:var(--muted); background:#0b1120; border:1px solid var(--border); border-radius:8px; padding:10px 14px; }
-    .job-row { display:flex; gap:10px; padding:3px 0; border-bottom:1px solid #1e293b; font-family:monospace; }
-    .job-row:last-child { border-bottom:none; }
-    .st-running { color:#38bdf8; } .st-completed { color:#4ade80; } .st-failed { color:#f87171; } .st-cancelled { color:#fbbf24; }
-  </style>
+  <title>VideoBlur Studio — 素材与任务管理</title>
+  <link rel="stylesheet" href="/static/css/common.css" />
+  <link rel="stylesheet" href="/static/css/index.css" />
+  <script src="/static/js/common.js" defer></script>
+  <script src="/static/js/index.js" defer></script>
 </head>
 <body>
   <header>
-    <h1>VideoBlur Studio</h1>
-    <div>
-      <input type="file" id="fileInput" accept="video/*" style="display:none" />
-      <button class="primary" onclick="document.getElementById('fileInput').click()">上传视频</button>
+    <h1>
+      <span>VideoBlur Studio</span>
+      <span class="badge muted" id="totalCountBadge">0 个视频</span>
+    </h1>
+    <div class="header-actions">
+      <div class="split-btn" id="startAllGroup">
+        <button type="button" class="primary" id="btnStartAll" title="对全部视频执行「检测 + 渲染」全流程">▶ 全部开始</button>
+        <button type="button" class="primary split-caret" id="btnStartAllMenu" aria-haspopup="true" aria-expanded="false" title="更多批量开始选项">▾</button>
+        <div class="dropdown-menu" id="startAllDropdown" hidden>
+          <button type="button" class="dropdown-item" data-start-all="unfinished">
+            <span>仅补跑未完成项</span>
+            <span class="dropdown-hint">未检测跑全流程，待渲染/已旧仅渲染</span>
+          </button>
+          <button type="button" class="dropdown-item" data-start-all="detect">
+            <span>全部仅检测 (Pass 1)</span>
+            <span class="dropdown-hint">仅生成轨迹，便于统一复核后再渲染</span>
+          </button>
+          <button type="button" class="dropdown-item" data-start-all="render">
+            <span>全部仅渲染 (Pass 2)</span>
+            <span class="dropdown-hint">对已有轨迹的视频批量渲染成片</span>
+          </button>
+        </div>
+      </div>
+      <button type="button" class="danger" id="btnStopAll">■ 全部停止</button>
+      <button type="button" id="btnRefresh">刷新</button>
+      <input type="file" id="fileInput" accept="video/*" multiple hidden />
+      <button type="button" class="primary" id="btnUpload">上传视频</button>
     </div>
   </header>
+
   <main>
-    <div class="toolbar">
-      <button class="active" data-filter="all" onclick="setFilter('all', this)">全部</button>
-      <button data-filter="review" onclick="setFilter('review', this)">待复核 (标黄)</button>
-      <button data-filter="blurred" onclick="setFilter('blurred', this)">已打码</button>
-      <button onclick="loadVideos()">刷新</button>
-      <button onclick="stopAllJobs()" style="background:#991b1b;border-color:#dc2626;">全部停止</button>
+    <div class="upload-bar" id="uploadBar" hidden>
+      <span id="uploadStatusText">准备上传...</span>
     </div>
-    <div id="jobsBox"></div>
-    <div id="videoList">加载中...</div>
+
+    <section class="filter-bar">
+      <div class="search-row">
+        <div class="search-wrap">
+          <input type="text" id="searchInput" placeholder="搜索文件名或视频 ID..." autocomplete="off" />
+          <button type="button" class="search-clear" id="btnClearSearch" title="清空搜索" hidden>×</button>
+        </div>
+        <select id="sortSelect" class="sort-select" aria-label="排序方式">
+          <option value="name_asc">按文件名 A → Z</option>
+          <option value="name_desc">按文件名 Z → A</option>
+          <option value="recent">按最近更新</option>
+          <option value="duration_desc">按时长从长到短</option>
+        </select>
+      </div>
+      <div class="filter-pills" id="filterPills">
+        <button type="button" class="active" data-filter="all">全部 <span class="pill-count" data-count="all">0</span></button>
+        <button type="button" data-filter="untracked">未检测 <span class="pill-count" data-count="untracked">0</span></button>
+        <button type="button" data-filter="review">待复核 <span class="pill-count" data-count="review">0</span></button>
+        <button type="button" data-filter="unrendered">待渲染/已旧 <span class="pill-count" data-count="unrendered">0</span></button>
+        <button type="button" data-filter="active">运行/排队中 <span class="pill-count" data-count="active">0</span></button>
+        <button type="button" data-filter="blurred">已打码 <span class="pill-count" data-count="blurred">0</span></button>
+        <button type="button" data-filter="failed">失败 <span class="pill-count" data-count="failed">0</span></button>
+      </div>
+    </section>
+
+    <section class="jobs-panel" id="jobsPanel">
+      <div class="jobs-header">
+        <div class="jobs-header-left" id="jobsToggle">
+          <span id="jobsArrow">▾</span>
+          <span id="jobsSummary">任务队列与最近日志</span>
+        </div>
+        <div>
+          <button type="button" class="sm ghost" id="btnClearFinishedJobs">清空已结束记录</button>
+        </div>
+      </div>
+      <div class="jobs-list" id="jobsList">暂无任务记录</div>
+    </section>
+
+    <section class="batch-bar" id="batchBar">
+      <div class="batch-left">
+        <label class="check-label">
+          <input type="checkbox" id="selectAllCheckbox" class="card-check" />
+          <span>全选当前列表</span>
+        </label>
+        <span id="selectionInfo" class="meta" style="margin:0;">未选中</span>
+        <button type="button" class="sm ghost" id="btnClearSelection" hidden>取消选择</button>
+      </div>
+      <div class="batch-actions">
+        <button type="button" class="sm primary" id="btnBatchStart" disabled>▶ 开始选中</button>
+        <button type="button" class="sm" id="btnBatchDetect" disabled>批量检测</button>
+        <button type="button" class="sm" id="btnBatchRender" disabled>批量渲染</button>
+        <button type="button" class="sm" id="btnBatchReset" disabled>清空检测状态</button>
+        <button type="button" class="sm danger" id="btnBatchDelete" disabled>批量删除</button>
+      </div>
+    </section>
+
+    <section id="videoList">
+      <div class="empty-card">加载中...</div>
+    </section>
   </main>
 
-  <script>
-    let currentFilter = 'all';
-    let videos = [];
-
-    function setFilter(f, btn) {
-      currentFilter = f;
-      document.querySelectorAll('.toolbar button[data-filter]').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      renderList();
-    }
-
-    async function api(url, opts) {
-      const r = await fetch(url, opts);
-      if (!r.ok) throw new Error(await r.text());
-      return r.json();
-    }
-
-    function fmtTime(ts) {
-      if (!ts) return '-';
-      const d = new Date(ts * 1000);
-      return d.toLocaleTimeString('zh-CN', { hour12: false });
-    }
-
-    async function loadVideos() {
-      videos = await api('/api/videos');
-      renderList();
-      const jobs = await api('/api/jobs');
-      const recent = jobs.slice(0, 8);
-      document.getElementById('jobsBox').innerHTML = recent.length
-        ? '<div style="margin-bottom:6px;color:#cbd5e1;font-weight:600;">最近任务日志（最近 8 条）</div>' +
-          recent.map(j => {
-            const t = fmtTime(j.finished_at || j.started_at || j.created_at);
-            const prog = j.total ? ` (${j.progress}/${j.total})` : '';
-            const kindLabel = j.kind === 'detect' ? '追踪检测' : '视频渲染';
-            return `<div class="job-row"><span style="color:#64748b;">[${t}]</span><span class="st-${j.status}">[${j.status}]</span><span>${kindLabel} · <strong>${j.video_id}</strong>${prog}</span><span style="color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${j.message || ''}</span></div>`;
-          }).join('')
-        : '暂无任务记录';
-    }
-
-    function renderList() {
-      const box = document.getElementById('videoList');
-      const filtered = videos.filter(v => {
-        if (currentFilter === 'review') return v.needs_review;
-        if (currentFilter === 'blurred') return v.blurred;
-        return true;
-      });
-      if (!filtered.length) {
-        box.innerHTML = '<div class="card">暂无匹配视频（可将视频放入 workspace/inputs/ 或点击右上角上传）</div>';
-        return;
-      }
-      box.innerHTML = filtered.map(v => {
-        const cls = v.needs_review ? 'review' : (v.blurred ? 'blurred' : '');
-        const badges = [
-          v.needs_review ? '<span class="badge warn">待复核</span>' : '',
-          v.output_stale ? '<span class="badge warn">成片已旧(需重渲染)</span>' : '',
-          v.blurred ? '<span class="badge ok">已打码</span>' : '',
-        ].join('');
-        const timeMeta = [
-          v.tracks_mtime ? `追踪: ${fmtTime(v.tracks_mtime)}` : '未追踪',
-          v.output_mtime ? `成片: ${fmtTime(v.output_mtime)}` : '未渲染',
-        ].join(' · ');
-        return `
-          <div class="card ${cls}">
-            <div>
-              <strong>${v.filename}</strong>${badges}
-              <div class="meta">${v.width || '?'}x${v.height || '?'} @ ${(v.fps || 0).toFixed(2)}fps · 帧数: ${v.total_frames || '?'} · 轨迹: ${v.track_count} · ${timeMeta}</div>
-            </div>
-            <div class="actions">
-              <button onclick="triggerDetect('${v.id}')">1. 检测</button>
-              <a class="btn" href="/editor?id=${encodeURIComponent(v.id)}">2. 关键帧微调</a>
-              <button class="primary" onclick="triggerRender('${v.id}')">3. 渲染成片</button>
-              ${v.has_output ? `<a class="btn" href="/api/videos/${encodeURIComponent(v.id)}/output" target="_blank">下载成片</a>` : ''}
-            </div>
-          </div>`;
-      }).join('');
-    }
-
-    async function triggerDetect(id) {
-      await api(`/api/videos/${encodeURIComponent(id)}/detect`, { method: 'POST' });
-      loadVideos();
-    }
-
-    async function triggerRender(id) {
-      await api(`/api/videos/${encodeURIComponent(id)}/render`, { method: 'POST' });
-      loadVideos();
-    }
-
-    async function stopAllJobs() {
-      await api('/api/jobs/cancel-all', { method: 'POST' });
-      loadVideos();
-    }
-
-    document.getElementById('fileInput').addEventListener('change', async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      const fd = new FormData();
-      fd.append('file', file);
-      await api('/api/videos/upload', { method: 'POST', body: fd });
-      e.target.value = '';
-      loadVideos();
-    });
-
-    loadVideos();
-    setInterval(loadVideos, 3000);
-  </script>
+  <div class="drop-overlay" id="dropOverlay" hidden>松开鼠标以上传视频文件</div>
 </body>
 </html>
